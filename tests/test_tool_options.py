@@ -846,9 +846,10 @@ class MergeRound3(Base):
         return [self.fresh(self.srcs[n], f"{n}.pdf", same_dir) for n in names]
 
     def widths(self, path):
-        out = subprocess.run(["magick", "identify", "-format", "%w ", str(path)], capture_output=True,
-                             text=True).stdout.split()
-        return [int(w) for w in out]
+        # pdfinfo, not `magick identify`: ImageMagick 7.1.2.36 reports only a PDF's first page.
+        out = subprocess.run(["pdfinfo", "-f", "1", "-l", "100000", str(path)], capture_output=True,
+                             text=True).stdout
+        return [round(float(w)) for w in re.findall(r"^Page\s+\d+\s+size:\s+([\d.]+)\s+x", out, re.M)]
 
     def merge(self, files, *opts, expect=0):
         argv = ["run", "--tool", "merge-pdf"]
