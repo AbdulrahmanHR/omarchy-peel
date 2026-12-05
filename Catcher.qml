@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 
 // The drop target that exists only while a wheel is armed.
 //
@@ -337,9 +338,9 @@ Item {
       // Omarchy's theme inside omarchy-shell; fixed colours when run standalone
       // (a plain `qs -p` config), where qs.Commons does not resolve.
       accent: "#4a9eff"  // Peel blue, whatever the theme
-      background: Color.background ? Qt.rgba(Color.background.r, Color.background.g, Color.background.b, 0.92) : "#eb101315"
-      foreground: Color.foreground || "#cacccc"
-      dim: Color.muted || "#707880"
+      background: Commons.Color.background ? Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 0.92) : "#eb101315"
+      foreground: Commons.Color.foreground || "#cacccc"
+      dim: Commons.Color.muted || "#707880"
       fontFamily: Style.fontFamily || ""
     }
 
@@ -357,9 +358,9 @@ Item {
       x: Math.max(8, Math.min(window.width - width - 8, wheel_.x + wheel_.cx - width / 2))
       y: Math.max(8, Math.min(window.height - height - 8, wheel_.y + wheel_.cy - height / 2))
       accent: "#4a9eff"
-      background: Color.background ? Qt.rgba(Color.background.r, Color.background.g, Color.background.b, 1) : "#101315"
-      foreground: Color.foreground || "#cacccc"
-      dim: Color.muted || "#707880"
+      background: Commons.Color.background ? Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 1) : "#101315"
+      foreground: Commons.Color.foreground || "#cacccc"
+      dim: Commons.Color.muted || "#707880"
       warn: "#e8a64a"
       fontFamily: Style.fontFamily || ""
       onCancelRequested: root.disarm()
