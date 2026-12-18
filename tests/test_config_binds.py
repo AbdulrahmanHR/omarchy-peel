@@ -166,6 +166,22 @@ class BindsTests(Base):
         # stale handles (e.g. old Shift_L) are disabled via the want-table
         self.assertIn("set_enabled(false)", lua)
 
+    def test_register_accepts_modifier_own_modmask(self):
+        # Hyprland 0.57 lists hl.bind("Shift_L") with modmask 1 (its own bit)
+        self.stage(after=[bind("Shift_L", modmask=1), bind("Control_L", modmask=4),
+                          bind("Alt_L", modmask=8), bind("mouse:272")])
+        proc = self.run_cmd(BINDS, "register")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(self.evals()), 1)
+        out = json.loads(self.run_cmd(BINDS, "status").stdout)
+        self.assertTrue(out["listed"])
+
+    def test_register_ignores_other_modmasks(self):
+        # A Shift_L bind under Super is not Peel's plain key bind
+        self.stage(after=[bind("Shift_L", modmask=64), bind("Control_L"), bind("Alt_L"), bind("mouse:272")])
+        proc = self.run_cmd(BINDS, "register")
+        self.assertEqual(proc.returncode, 1)
+
     def test_register_refuses_on_config_errors(self):
         self.stage()
         (self.fake / "configerrors").write_text("error: bad line\n")

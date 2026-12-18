@@ -88,12 +88,23 @@ def watched(keys):
     return sorted({k for k in keys.values() if k != "off"} | {MOUSE})
 
 
+# Hyprland 0.57 lists a bind on a modifier key with that modifier's own bit in
+# its modmask (hl.bind("Shift_L") shows modmask 1), since the key holds it down
+# as it fires; older releases list 0. Both mean "the key alone".
+OWN_MOD = {"Shift": 1, "Control": 4, "Alt": 8, "Super": 64}
+
+
+def plain_mods(key):
+    own = OWN_MOD.get(key.rsplit("_", 1)[0]) if key.endswith(("_L", "_R")) else None
+    return {0, own} if own else {0}
+
+
 def plain_binds(keys):
-    """{key: (consuming, non_consuming)} for modmask-0 binds on our keys."""
+    """{key: (consuming, non_consuming)} for unmodified binds on our keys."""
     watch = set(watched(keys))
     counts = {}
     for b in json.loads(hyprctl("-j", "binds") or "[]"):
-        if b.get("modmask") == 0 and b.get("key") in watch:
+        if b.get("key") in watch and b.get("modmask") in plain_mods(b["key"]):
             c, n = counts.get(b["key"], (0, 0))
             counts[b["key"]] = (c, n + 1) if b.get("non_consuming") else (c + 1, n)
     return counts
