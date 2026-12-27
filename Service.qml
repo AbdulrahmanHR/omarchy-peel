@@ -2,6 +2,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
+import qs.Commons as Commons
+import "Labels.js" as Labels
 import "Shared.js" as Shared
 
 // Peel's always-loaded half: Hyprland binds, the drag catcher and the job queue.
@@ -25,6 +27,8 @@ Item {
   readonly property string bindsBin: pluginFolder + "/bin/peel-binds"
   readonly property string toolBin: pluginFolder + "/bin/peel-tool"
 
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
   // --- config ---------------------------------------------------------------
 
   property var config: ({ keys: { convert: "Shift_L", tools: "Control_L", actions: "Alt_L" } })
@@ -37,7 +41,10 @@ Item {
   // value of every remembered field, keyed by field key.
   property var toolFields: []
   property var effectiveTools: ({})
+  // Two separate failures, each with its own message for the panel: the key
+  // binds could not be registered, or a setting was turned down.
   property string bindsError: ""
+  property string configError: ""
 
   function reloadConfig() {
     if (!configProc.running) configProc.running = true
@@ -49,14 +56,19 @@ Item {
 
   // name: "quality", "advanced.video.crf", "output.location", ...; value is a
   // string as the CLI takes it ("default" clears an advanced override).
-  // peel validates; a rejected value lands in bindsError for the panel.
+  // peel validates; a rejected value lands in configError for the panel, and
+  // stays there until the next change (not just the next one in the queue).
   function setConfig(name, value) {
+    if (!setKeyProc.running && !configQueue.length) configError = ""
     // Queued, not dropped: stepping a value quickly in the panel sends several
     // sets while one is still running. A later set of the same name wins.
     configQueue = configQueue.filter(item => item.name !== String(name))
       .concat([{ name: String(name), value: String(value) }])
     nextConfigSet()
   }
+
+  // What a command printed about its failure, without its own name in front.
+  function message(text) { return String(text).trim().replace(/^peel(-\w+)?: /, "") }
 
   property var configQueue: []
 
@@ -93,7 +105,7 @@ Item {
     id: setKeyProc
     stderr: StdioCollector { id: setKeyErr }
     onExited: (code) => {
-      root.bindsError = code === 0 ? "" : setKeyErr.text.trim()
+      if (code !== 0) root.configError = root.message(setKeyErr.text) || strings.t("error.settingFallback")
       if (root.configQueue.length) root.nextConfigSet()
       else root.reloadConfig()
     }
@@ -119,7 +131,7 @@ Item {
     command: [root.bindsBin, "register"]
     stderr: StdioCollector { id: bindsErr }
     onExited: (code) => {
-      root.bindsError = code === 0 ? "" : (bindsErr.text.trim() || "Could not add Peel's key binds")
+      root.bindsError = code === 0 ? "" : (root.message(bindsErr.text) || strings.t("error.bindsFallback"))
       if (code !== 0) console.warn("peel: " + root.bindsError)
       if (root.bindsAgain) { root.bindsAgain = false; root.registerBinds() }
     }
@@ -135,6 +147,7 @@ Item {
   Component.onCompleted: {
     Shared.setService(root)
     reloadConfig()
+    findLocalsend()
   }
   Component.onDestruction: {
     if (Shared.service === root) Shared.setService(null)
@@ -172,7 +185,7 @@ Item {
 
   // Files copied in a file manager, then a shortcut:
   //   omarchy-shell peel wheel convert      (qs ipc call peel wheel convert)
-  IpcHandler {
+  Commons.ShellIpc {
     target: "peel"
     function wheel(mode: string): string {
       root.openFromClipboard(mode)
@@ -193,7 +206,7 @@ Item {
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i].trim()
       if (!line || line.charAt(0) === "#") continue
-      if (line.indexOf("file://") === 0) line = decodeURIComponent(line.substring(7).replace(/^localhost/, ""))
+      if (line.indexOf("file://") === 0) line = Labels.decodePath(line.substring(7).replace(/^localhost/, ""))
       if (line.charAt(0) === "/" && out.indexOf(line) < 0) out.push(line)
     }
     return out
@@ -215,7 +228,7 @@ Item {
       onStreamFinished: {
         var paths = root.clipboardPaths(text)
         if (!paths.length) {
-          Quickshell.execDetached(["notify-send", "-a", "Peel", "--", "Nothing to convert", "Copy files in the file manager first."])
+          root.notify(strings.t("notify.clipboardEmpty"), strings.t("notify.clipboardEmpty.body"))
           return
         }
         cursorProc.paths = paths
@@ -247,7 +260,8 @@ Item {
   property var history: []
 
   // What the dropped files can become (wheel "convert", from peel) or have
-  // done to them (wheel "tools", from peel-tool): callback([{ id, label }]).
+  // done to them (wheel "tools", from peel-tool): callback([{ id, label }], missing),
+  // where missing names the programs some tools could not be offered without.
   function targetsFor(wheel, paths, callback) {
     var command = wheel === "tools"
       ? [root.toolBin, "targets", "--json", "--"].concat(paths)
@@ -266,30 +280,32 @@ Item {
 
       // Exactly one callback, then gone: on output, on exit without output,
       // or after 8 s if the process never started or hangs.
-      function finish(list) {
+      function finish(list, missing) {
         if (delivered) return
         delivered = true
         running = false
-        if (callback) callback(list)
+        if (callback) callback(list, missing || [])
         destroy()
       }
 
       stdout: StdioCollector {
         onStreamFinished: {
-          var list = []
+          var list = [], missing = []
           try {
-            list = (JSON.parse(text)[tp.listKey] || []).map(t => ({
+            var data = JSON.parse(text)
+            missing = data.missing || []
+            list = (data[tp.listKey] || []).map(t => ({
               id: t.ext || t.id,
-              label: t.label,
+              label: tp.listKey === "tools" ? strings.t("tool." + t.id, t.label) : t.label,
               options: t.options || [],
               ask: t.ask === true,
               description: tp.listKey === "tools"
-                ? (root.toolDescriptions[t.id] || "")
-                : "Save a " + t.label + " copy" + (root.config.output && root.config.output.location === "folder" && root.config.output.folder
-                                                    ? " in your Peel folder" : " next to the original")
+                ? strings.t("tool." + t.id + ".description", "")
+                : strings.t(root.config.output && root.config.output.location === "folder" && root.config.output.folder
+                            ? "convert.folder" : "convert.beside").arg(t.label)
             }))
           } catch (e) {}
-          tp.finish(list)
+          tp.finish(list, missing)
         }
       }
       // tp is null by then if output already delivered and destroyed it.
@@ -315,7 +331,7 @@ Item {
     var proc = jsonComponent.createObject(root, {
       command: [root.toolBin, "check", "--json", "--tool", tool].concat(optArgs, ["--"], paths),
       callback: callback,
-      fallback: { ok: false, error: "Could not check these settings", outputs: 0, summary: "" } })
+      fallback: { ok: false, error: strings.t("error.check"), outputs: 0, summary: "" } })
     proc.running = true
   }
 
@@ -354,7 +370,7 @@ Item {
   function enqueue(wheel, target, label, paths, opts) {
     var job = { id: nextJobId++, wheel: wheel, target: target, label: label, files: paths,
                 opts: opts || {},
-                state: "queued", pct: 0, index: 0, done: 0, failed: 0, outputs: [], error: "" }
+                state: "queued", pct: 0, index: 0, done: 0, failed: 0, outputs: [], error: "", warning: "" }
     jobs = jobs.concat([job])
     pump()
   }
@@ -390,6 +406,7 @@ Item {
         else if (ev.event === "progress") root.updateJob(job.id, { pct: ev.pct })
         else if (ev.event === "done") root.updateJob(job.id, { done: job.done + 1, outputs: job.outputs.concat(ev.outputs || [ev.output]) })
         else if (ev.event === "finished") root.updateJob(job.id, { finished: true })
+        else if (ev.event === "warning") root.updateJob(job.id, { warning: ev.message })
         else if (ev.event === "error") root.updateJob(job.id, { failed: job.failed + 1, error: ev.message })
       }
     }
@@ -399,7 +416,7 @@ Item {
         // A non-zero exit, or no "finished" event, is a failure even when no
         // "error" event arrived (crash, kill, bad option).
         var broken = code !== 0 || !job.finished
-        if (broken && !job.failed) job = Object.assign({}, job, { failed: 1, error: job.error || "Stopped before finishing (exit " + code + ")" })
+        if (broken && !job.failed) job = Object.assign({}, job, { failed: 1, error: job.error || strings.t("error.stopped").arg(code) })
         root.history = [Object.assign({}, job, { state: job.failed ? "failed" : "done", pct: 100 })]
           .concat(root.history).slice(0, 20)
         root.jobs = root.jobs.filter(j => j.id !== job.id)
@@ -410,36 +427,61 @@ Item {
 
   // --- actions ------------------------------------------------------------------
 
-  readonly property var toolDescriptions: ({
-    "compress": "Smaller file, same format",
-    "strip-metadata": "Removes hidden details: GPS location, camera, author, dates",
-    "resize-half": "Smaller copy, 50% by default",
-    "rotate": "Turn it; 90° clockwise by default",
-    "to-grayscale": "Black and white copy",
-    "trim-silence": "Cut the silence at the start and end",
-    "extract-audio": "Save the soundtrack as M4A",
-    "snapshot": "Save one frame as a PNG",
-    "merge-pdf": "Join the PDFs into one, in order",
-    "split-pdf": "By page, every N pages or ranges"
-  })
+  // LocalSend is optional, so its action is offered only where the program is.
+  // Looked up at start and again each time a wheel closes, for the next one: the
+  // answer must not move the segments under the pointer.
+  property bool localsendFound: false
 
-  readonly property var actionSegments: [
-    { id: "copy-path", label: "Copy path", description: "Copy the file's path as text" },
-    { id: "copy-file", label: "Copy file", description: "Copy the file to paste in another app" },
-    { id: "terminal", label: "Terminal", description: "Open a terminal in its folder" },
-    { id: "localsend", label: "LocalSend", description: "Send to a nearby device" },
-    { id: "open", label: "Open", description: "Open with the default app" }
-  ]
+  function findLocalsend() {
+    if (!localsendProc.running) localsendProc.running = true
+  }
+
+  Connections {
+    target: catcher
+    function onMappedChanged() { if (!catcher.mapped) root.findLocalsend() }
+  }
+
+  Process {
+    id: localsendProc
+    command: ["sh", "-c", "command -v localsend >/dev/null 2>&1"]
+    onExited: (code) => { root.localsendFound = code === 0 }
+  }
+
+  readonly property var actionSegments: ["copy-path", "copy-file", "terminal", "localsend", "open"]
+    .filter(id => id !== "localsend" || root.localsendFound)
+    .map(id => ({ id: id, label: strings.t("action." + id), description: strings.t("action." + id + ".description") }))
+
+  // A big selection must not flood the desktop with windows: past these limits
+  // only the first ones open, and a notification says so.
+  readonly property int maxOpenFiles: 10
+  readonly property int maxTerminals: 4
+
+  function notify(summary, body) {
+    Quickshell.execDetached(["notify-send", "-a", "Peel", "--", summary, body || ""])
+  }
+
+  function openLimited(list, max, messageKey, open) {
+    list.slice(0, max).forEach(open)
+    if (list.length > max)
+      notify(Labels.fill(strings.tn(messageKey, list.length),
+        [Commons.I18n.formatNumber(list.length), Commons.I18n.formatNumber(max)]))
+  }
 
   function runAction(id, paths) {
     if (!paths.length) return
-    var dir = paths[0].substring(0, paths[0].lastIndexOf("/")) || "/"
     if (id === "copy-path") Quickshell.execDetached(["wl-copy", "--", paths.join("\n")])
     else if (id === "copy-file")
       Quickshell.execDetached(["wl-copy", "--type", "text/uri-list", "--",
                                paths.map(p => "file://" + p.split("/").map(encodeURIComponent).join("/")).join("\r\n")])
-    else if (id === "terminal") Quickshell.execDetached(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + dir])
+    else if (id === "terminal") {
+      // One terminal per folder the files are in, so usually just one.
+      var folders = paths.map(p => p.substring(0, p.lastIndexOf("/")) || "/")
+        .filter((dir, i, all) => all.indexOf(dir) === i)
+      openLimited(folders, maxTerminals, "notify.terminalLimited",
+        dir => Quickshell.execDetached(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + dir]))
+    }
     else if (id === "localsend") Quickshell.execDetached(["setsid", "uwsm-app", "--", "localsend", "--headless", "send"].concat(paths))
-    else if (id === "open") Quickshell.execDetached(["xdg-open", paths[0]])
+    else if (id === "open")  // xdg-open takes one file at a time
+      openLimited(paths, maxOpenFiles, "notify.openLimited", path => Quickshell.execDetached(["xdg-open", path]))
   }
 }

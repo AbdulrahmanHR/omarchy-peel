@@ -158,6 +158,26 @@ class ConfigCommand(Base):
         out = self.cfg_json()["config"]["output"]
         self.assertEqual(out, {"location": "folder", "folder": str(folder)})
 
+    def test_relative_output_folder_is_never_used(self):
+        for folder in ("exports", "./exports", "~/exports"):
+            with self.subTest(folder=folder):
+                self.assertEqual(self.peel("config", "set", "output.folder", folder).returncode, 1)
+        (self.cfg / "peel").mkdir(parents=True)
+        (self.cfg / "peel" / "config.json").write_text(
+            json.dumps({"output": {"location": "folder", "folder": "exports"}}))
+        proc = self.ok("config", "--json")
+        self.assertIn("output.folder must be an absolute path", proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["config"]["output"], {"location": "folder", "folder": ""})
+        # A folder of that name in the current directory must not be picked up.
+        (self.tmp / "exports").mkdir()
+        src = self.mk("a.png", "-size", "8x8", "xc:red")
+        proc = subprocess.run([str(PEEL), "convert", "--to", "webp", str(src)], capture_output=True, text=True,
+                              env=self.env, cwd=self.tmp, timeout=60)
+        self.assertEqual(proc.stdout.strip(), str(self.work / "a.webp"))
+        self.assertIn("output.folder must be an absolute path", proc.stderr)
+        self.assertIn("next to the originals", proc.stderr)
+        self.assertEqual(list((self.tmp / "exports").iterdir()), [])
+
     def test_write_is_atomic_leaves_only_config(self):
         self.set("quality", "high")
         self.assertEqual([p.name for p in (self.cfg / "peel").iterdir()], ["config.json"])

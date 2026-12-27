@@ -47,14 +47,45 @@ o.bind("SUPER + ALT + C", "Peel wheel", "omarchy-shell peel wheel convert")
 
 The wheel opens at the cursor with keyboard focus: arrow keys pick,
 <kbd>Tab</kbd> switches wheel, <kbd>Enter</kbd> applies, <kbd>Esc</kbd>
-closes. Hover works, and clicking a tab switches wheel. If the clipboard holds no files, Peel says so
-in a notification.
+closes. Hover works, and clicking a tab switches wheel. Copied text also counts when each file
+is on its own line as an absolute path or a `file://` address. If the clipboard holds no files,
+Peel says so in a notification.
+
+### Folio right-click menu
+
+`folio/` is an optional plugin for the Folio file manager. It adds **Convert To** and
+**Peel Tools** to the right-click menu. Link it from the installed plugin, then
+press <kbd>F5</kbd> in Folio:
+
+```bash
+mkdir -p ~/.local/share/folio/plugins
+ln -s ~/.config/omarchy/plugins/io.github.abdulrahmanhr.peel/folio \
+      ~/.local/share/folio/plugins/peel
+```
+
+The link keeps the menu in step with plugin updates. A copy (`cp -r`) works too,
+but has to be copied again after an update. Folio skips a plugin folder that
+other users or your group can write to; `chmod -R go-w` on the `folio` folder
+fixes that.
+
+- The new files, and any error, are reported in Folio's status bar instead of a
+  notification. Closing Folio stops the conversion.
+- The menu shows when every selected file is of one kind, such as all images. Word
+  processor files, `.doc`, and Markdown/EPUB count as separate kinds, and so does SVG.
+  Folders are never offered.
+- Peel Tools holds the tools that need no answers: compress, resize, remove info,
+  rotate, grayscale, trim silence, extract audio, snapshot. They use your saved
+  tool options. Merge PDFs and Split pages stay on the wheel.
+- `.txt` and `.zip` files have no menu, because Folio would then also show it on source
+  code and on every DOCX. Use the wheel for those.
+- Folio's menu is fixed, so it lists a format even when the program for it is not
+  installed; choosing it names the missing program.
 
 ### Nautilus
 
 An optional extension adds a **Convert to** submenu to the right-click menu,
-with the same formats the wheel would show. It only appears for local regular
-files, and runs the same `peel` the wheel uses.
+with the same formats the wheel would show. Folders, remote files and types Peel
+cannot read are left out, and the menu says so ("Convert 2 of 3 to").
 
 ```bash
 mkdir -p ~/.local/share/nautilus-python/extensions
@@ -84,9 +115,9 @@ Input-only formats can be converted *from* but not *to*.
 | Archive | bsdtar, 7z | ZIP, TAR, TAR.GZ, 7Z | TAR.XZ, TAR.BZ2, RAR |
 
 `peel targets FILE...` prints what the given files can become, and a target
-only shows up if the tool that would do the work is installed. With several
+only shows up if the programs that would do the work are installed. With several
 files, only formats valid for all of them are listed. A file is never offered
-its own format. pandoc is optional: without it, Markdown and EPUB are simply
+its own format. If you ask for one that needs a missing program, the error names it. pandoc is optional: without it, Markdown and EPUB are simply
 missing and LibreOffice covers the rest. PDF to DOCX needs the optional
 `python-pdf2docx` (AUR, AGPL-3.0, run as a separate program, never through
 LibreOffice); the layout may differ from the PDF, and scanned PDFs are not
@@ -104,9 +135,9 @@ Tools (`peel-tool targets FILE...` lists the ones valid for your files):
 
 | Tool | What it does | Works on |
 |---|---|---|
-| Compress | Smaller file, same format; light / medium / strong | images, video, audio, PDF |
+| Compress | Smaller file, same format (AVI and WMV become MP4); light / medium / strong. Lossless audio is skipped | images, video, audio, PDF |
 | Remove info | Removes hidden details: GPS location, camera, author, dates; output is named `name (no info)` | images, video, audio, PDF |
-| Resize | Smaller copy: 50% by default, or 25% / 75% | images, video |
+| Resize | Smaller copy: 50% by default, or 25% / 75%; named `name (half)`, `name (25%)` or `name (75%)` | images, video |
 | Rotate | Turn 90° clockwise by default, or 180° / 270°; PDFs can rotate only chosen pages | images, video, PDF |
 | Grayscale | Black and white copy | images |
 | Trim silence | Cut the silence at the start and end (threshold -60 / -50 / -40 dB) | audio |
@@ -114,6 +145,9 @@ Tools (`peel-tool targets FILE...` lists the ones valid for your files):
 | Snapshot | Save one frame as a PNG, at 10% of the video by default (0-100%) | video |
 | Merge PDFs | Join the PDFs into one, in the order shown; pick pages per file, or insert the others into the first PDF after a chosen page | PDF |
 | Split pages | One PDF per page by default; or every N pages, one file per range (`1-3, 5, 8-end`), equal parts, chosen pages into one PDF, or everything but chosen pages; pages accept `odd`, `even`, `1-9:2`; optional output folder | PDF |
+
+Resizing or rotating an AVI or WMV also gives an MP4. A page selection that matches no page, such as
+`even` in a one-page PDF, is an error and writes nothing.
 
 Options are saved with `peel config set tools.<key> VALUE`, or passed per run as `peel-tool run --opt KEY=VALUE`; see [docs/tool-options.md](docs/tool-options.md).
 
@@ -123,9 +157,9 @@ Actions:
 |---|---|
 | Copy path | Copy the file's path as text |
 | Copy file | Copy the file to paste in another app |
-| Terminal | Open a terminal in its folder |
-| LocalSend | Send to a nearby device |
-| Open | Open with the default app |
+| Terminal | Open a terminal in its folder (at most 4 folders at once) |
+| LocalSend | Send to a nearby device; only shown when `localsend` is installed |
+| Open | Open with the default app (at most 10 files at once) |
 
 ## Quality and output
 
@@ -147,8 +181,11 @@ wins over the preset and can be removed again.
 | PDF page image resolution | 72, 150, 200, 300, 600 dpi | 300 / 300 / 150 |
 | Keep metadata | on / off | on / on / off |
 
+AVIF uses the image quality minus 25 (85 becomes 60), because its scale is stricter.
+
 Output goes **next to the original** by default, or into one folder you choose
-(an absolute path to an existing, writable directory).
+(an absolute path to an existing, writable directory). A relative path is refused. If the
+folder is missing when a job runs, the output goes next to the original and Peel says so.
 
 Settings live in `~/.config/peel/config.json`. You can also use the CLI;
 the format is documented in [`docs/settings-contract.md`](docs/settings-contract.md).
@@ -166,8 +203,9 @@ peel config set output.folder ~/Converted
 - Drops are accepted as **copy only**. The file manager offers Copy and Move,
   and accepting a move would let it delete your original.
 - Peel **never overwrites**: if the output name is taken, it picks a new one.
-- Every external program is started with an argument list, never through a
-  shell. File names are never parsed as commands.
+- Converters and tools are started with an argument list, never through a
+  shell. File names are never parsed as commands. (The clipboard is read with
+  `wl-paste` in a fixed shell command that contains no file names.)
 - Each conversion runs in a memory-capped `systemd-run --user` scope, so a
   hostile or broken file cannot take the machine down with it.
 - LibreOffice runs inside a `bwrap` sandbox with no network that sees only
@@ -175,16 +213,17 @@ peel config set output.folder ~/Converted
   file being converted. A document cannot pull other files from your home
   directory into its output (LibreOffice's HTML import otherwise embeds any
   readable local image it references).
-- Archives are checked before they are extracted: absolute paths, `..`
-  components, links that leave the archive, special files and hard links are
-  rejected.
+- Archives are checked twice. Before unpacking: absolute paths, `..`
+  components, too many entries and too large an unpacked size are rejected.
+  After unpacking into a private temporary folder, and before anything is packed
+  again: links that leave the archive, hard links and special files are rejected.
 - The mouse and key binds are added to Hyprland at run time, are
   non-consuming (your own bindings still fire), and are never written to your
   config. They are switched off when Peel stops.
 
 ## Requirements
 
-- Omarchy 4 (Quattro) on Hyprland.
+- Omarchy 4.5.0 or later on Hyprland.
 - Arch packages, depending on what you want to convert:
 
 ```bash
@@ -194,13 +233,14 @@ sudo pacman -S ffmpeg imagemagick librsvg libreoffice-fresh poppler \
 
 | Package | Used for |
 |---|---|
-| `ffmpeg` | audio, video, GIF; most video and audio tools |
-| `imagemagick`, `libheif` | images, including HEIC and AVIF |
+| `ffmpeg` (with `ffprobe`) | audio, video, GIF; every video and audio tool |
+| `imagemagick`, `libheif` | images, including HEIC and AVIF; SVG to JPG and WebP |
 | `librsvg` | SVG |
 | `libreoffice-fresh`, `bubblewrap` | documents, spreadsheets, slides (LibreOffice only runs sandboxed) |
-| `poppler` | PDF to images and text |
-| `ghostscript`, `qpdf` | PDF compress, merge, split, clean metadata |
-| `7zip`, `libarchive` | archives |
+| `poppler` | PDF to images and text, slides to images |
+| `ghostscript` | PDF compress |
+| `qpdf` | PDF merge, split, rotate, remove info, page counts |
+| `libarchive`, `7zip` | archives (`7zip` for 7Z and RAR) |
 | `wl-clipboard` | Copy path, Copy file, keyboard path |
 | `python` | the `peel` and `peel-tool` programs |
 | `pandoc` (optional) | Markdown and EPUB |
@@ -217,10 +257,10 @@ omarchy plugin add https://github.com/AbdulrahmanHR/omarchy-peel --enable
 ```
 
 Omarchy asks before cloning. Plugins run as unsandboxed code inside the Omarchy
-shell, so read the code before you enable it. Then add the Peel widget to the
-bar in the bar settings; it shows conversions in progress and lets you change
-the wheel keys, quality and output folder. The wheels work once the plugin is
-enabled; the widget is how you configure them.
+shell, so read the code before you enable it. `--enable` turns it on
+straight away; without it, Omarchy asks. It also asks where on the bar the
+Peel widget goes (the right, unless you pick another place).
+It shows conversions in progress and lets you change the wheel keys, quality and output folder.
 
 ## Uninstall
 
@@ -229,8 +269,15 @@ omarchy plugin remove io.github.abdulrahmanhr.peel
 ```
 
 This removes the plugin folder. Peel's run-time Hyprland binds are switched off
-when the plugin stops, so nothing is left in your Hyprland config. If you linked
-the Nautilus extension, remove the link too:
+when the plugin stops, so nothing is left in your Hyprland config. If you added
+the Folio menu, remove its link (use `rm -r` if you copied the folder) and press
+<kbd>F5</kbd> in Folio:
+
+```bash
+rm ~/.local/share/folio/plugins/peel
+```
+
+If you linked the Nautilus extension:
 
 ```bash
 rm ~/.local/share/nautilus-python/extensions/peel.py
@@ -254,12 +301,16 @@ Validate the plugin manifest with `omarchy plugin validate .`.
 | Path | What it is |
 |---|---|
 | `manifest.json`, `Service.qml`, `Panel.qml` | The plugin: service and bar widget |
-| `Catcher.qml`, `Wheel.qml` | The drop target and the wheel |
+| `Catcher.qml`, `Wheel.qml`, `OptionsCard.qml` | The drop target, the wheel and the tool options card |
 | `bin/peel`, `bin/peel-tool` | Conversion and tools, usable on their own |
 | `bin/peel-binds` | Registers and removes the run-time Hyprland binds |
 | `registry/formats.json` | Every format, kind and engine route |
+| `registry/tool-options.json` | Every tool option |
+| `i18n/en.json` | The text shown on the wheel, card and panel |
+| `folio/` | The Folio right-click menu |
 | `nautilus/peel.py` | The Nautilus extension |
 | `docs/settings-contract.md` | Config file and `peel config` contract |
+| `docs/tool-options.md` | Tool options and `peel-tool` contract |
 
 ## Limitations
 

@@ -30,56 +30,90 @@ def find_peel():
     return shutil.which("peel")
 
 
+def known_file(peel, path, mime):
+    # Whether peel's registry lists this file's extension or type.
+    try:
+        registry = os.path.join(os.path.dirname(os.path.realpath(peel)), "..", "registry", "formats.json")
+        with open(registry, encoding="utf-8") as fh:
+            formats = json.load(fh)["formats"]
+    except (OSError, ValueError, KeyError):
+        return False
+    name = os.path.basename(path).lower()
+    return any(
+        name.endswith("." + ext)
+        for key, fmt in formats.items()
+        for ext in [key, *fmt.get("aliases", [])]
+    ) or any(mime in fmt.get("mime", []) for fmt in formats.values())
+
+
 class PeelAction(GObject.GObject, Nautilus.MenuProvider):
     def __init__(self):
         super().__init__()
-        self._cache = {}  # key -> (expires_at, [{"ext", "label"}, ...])
+        self._cache = {}  # key -> (expires_at, paths, [{"ext", "label"}, ...])
 
     def _selected_paths(self, files):
-        # Local regular files only: no directories, no remote URIs.
-        paths = []
+        # {path: type} of the local regular files: folders, remote files,
+        # sockets and files that are gone are left out.
+        paths = {}
         for file in files:
             if file.get_uri_scheme() != "file" or file.is_directory():
                 continue
             location = file.get_location()
             path = location.get_path() if location else None
-            if path and os.path.isfile(path) and path not in paths:
-                paths.append(path)
+            if path and os.path.isfile(path):
+                paths[path] = file.get_mime_type()
         return paths
 
-    def _targets(self, peel, paths):
-        # Ask peel what every selected file can become; cached briefly so
-        # reopening the menu does not respawn it.
+    def _ask(self, peel, paths):
+        # What every one of paths can become; None when peel refuses one.
+        targets = []
+        result = subprocess.run(
+            [peel, "targets", "--json", "--", *paths],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=TARGETS_TIMEOUT,
+        )
+        if result.returncode != 0:
+            return None
+        for t in json.loads(result.stdout).get("convert", []):
+            if t.get("ext") and t.get("label"):
+                targets.append({"ext": t["ext"], "label": t["label"]})
+        return targets
+
+    def _targets(self, peel, selected):
+        # (paths to convert, their common targets); cached briefly so
+        # reopening the menu does not respawn peel.
+        paths = list(selected)
         try:
             key = tuple((p, os.stat(p).st_mtime_ns) for p in paths)
         except OSError:
-            return []
+            return [], []
         now = time.monotonic()
         hit = self._cache.get(key)
         if hit and hit[0] > now:
-            return hit[1]
+            return hit[1], hit[2]
 
-        targets = []
         try:
-            result = subprocess.run(
-                [peel, "targets", "--json", "--", *paths],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=TARGETS_TIMEOUT,
-            )
-            if result.returncode == 0:
-                for t in json.loads(result.stdout).get("convert", []):
-                    if t.get("ext") and t.get("label"):
-                        targets.append({"ext": t["ext"], "label": t["label"]})
+            targets = self._ask(peel, paths)
+            if targets is None:
+                # One unsupported file must not hide the menu for the rest.
+                known = [p for p in paths if known_file(peel, p, selected[p])]
+                if known and len(known) < len(paths):
+                    paths = known
+                    targets = self._ask(peel, paths)
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-            targets = []
+            targets = None
+        targets = targets or []
 
         self._cache = {k: v for k, v in self._cache.items() if v[0] > now}
-        self._cache[key] = (now + CACHE_SECONDS, targets)
-        return targets
+        self._cache[key] = (now + CACHE_SECONDS, paths, targets)
+        return paths, targets
 
     def _on_activate(self, _menu, peel, ext, paths):
+        paths = [p for p in paths if os.path.isfile(p)]  # some may be gone by now
+        if not paths:
+            return
         # Detached so Nautilus never blocks; peel sends its own notification.
         subprocess.Popen(
             [peel, "convert", "--to", ext, "--notify", "--", *paths],
@@ -95,17 +129,20 @@ class PeelAction(GObject.GObject, Nautilus.MenuProvider):
         if not peel:
             return []
 
-        paths = self._selected_paths(files)
-        if not paths:
+        selected = self._selected_paths(files)
+        if not selected:
             return []
 
-        targets = self._targets(peel, paths)
+        paths, targets = self._targets(peel, selected)
         if not targets:
             return []
 
+        # Say so when part of the selection will not be converted.
+        all_of_them = len(paths) == len(files)
+
         top = Nautilus.MenuItem(
             name="PeelNautilus::convert",
-            label="Convert to",
+            label="Convert to" if all_of_them else f"Convert {len(paths)} of {len(files)} to",
             icon="document-save-as",
         )
         submenu = Nautilus.Menu()

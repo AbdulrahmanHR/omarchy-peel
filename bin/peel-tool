@@ -15,6 +15,11 @@ stdin/stdout with explicit coders, ffmpeg given file: URLs restricted to the
 file protocol, work done in a temp file with a name no user input reaches.
 """
 
+import contextlib
+import ctypes
+import functools
+import html
+import io
 import json
 import os
 import re
@@ -23,13 +28,15 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.parse
 from pathlib import Path
 
 MEMORY_MAX = "4G"
 PEEL = Path(__file__).resolve().parent / "peel"
-OPTION_FIELDS = json.loads((Path(__file__).resolve().parent.parent / "registry" / "tool-options.json")
-                           .read_text())["fields"]
+REGISTRY = Path(__file__).resolve().parent.parent / "registry"
+OPTION_FIELDS = json.loads((REGISTRY / "tool-options.json").read_text())["fields"]
 FIELD_BY_KEY = {f["key"]: f for f in OPTION_FIELDS}
 MAX_OUTPUTS = 2000
 MAX_REFS = 10000
@@ -38,24 +45,34 @@ LOSSY_AUDIO = {"mp3", "opus", "ogg", "m4a", "wma"}
 # the input (playlists, concat scripts, device and network inputs).
 UNSAFE_DEMUXERS = {"concat", "hls", "applehttp", "dash", "m3u8", "ffmetadata", "tee",
                    "image2", "lavfi", "sdp", "rtp", "rtsp"}
+PR_SET_PDEATHSIG = 1
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 TIMEOUT_SECONDS = {"magick": 600, "ffmpeg": 4 * 3600, "gs": 1800, "qpdf": 600}
 
-KIND_EXTS = {
-    "image": {"jpg", "jpeg", "png", "webp", "avif", "heic", "tiff", "bmp", "gif"},
-    "video": {"mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v"},
+# Extension (aliases included) or MIME type -> format key, from the registry bin/peel uses.
+EXT_FORMAT, MIME_FORMAT = {}, {}
+for _key, _format in json.loads((REGISTRY / "formats.json").read_text())["formats"].items():
+    for _ext in [_key] + _format.get("aliases", []):
+        EXT_FORMAT[_ext] = _key
+    for _mime in _format.get("mime", []):
+        MIME_FORMAT.setdefault(_mime, _key)
+
+# The formats the tools take. Every table from here on is keyed by format, never by alias.
+KIND_FORMATS = {
+    "image": {"jpg", "png", "webp", "avif", "heic", "tiff", "bmp", "gif"},
+    "video": {"mp4", "mov", "mkv", "webm", "avi", "wmv"},
     "audio": {"mp3", "m4a", "wav", "flac", "ogg", "opus", "aiff", "wma"},
     "pdf": {"pdf"},
 }
-EXT_KIND = {e: k for k, exts in KIND_EXTS.items() for e in exts}
+FORMAT_KIND = {f: k for k, formats in KIND_FORMATS.items() for f in formats}
 
-IMAGE_CODER = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "webp": "WEBP", "avif": "AVIF",
+IMAGE_CODER = {"jpg": "JPEG", "png": "PNG", "webp": "WEBP", "avif": "AVIF",
                "heic": "HEIC", "tiff": "TIFF", "bmp": "BMP", "gif": "GIF"}
-MUXER = {"mp4": "mp4", "m4v": "mp4", "mov": "mov", "mkv": "matroska", "webm": "webm",
+MUXER = {"mp4": "mp4", "mov": "mov", "mkv": "matroska", "webm": "webm",
          "avi": "avi", "wmv": "asf", "mp3": "mp3", "m4a": "ipod", "wav": "wav",
-         "flac": "flac", "ogg": "ogg", "opus": "opus", "aiff": "aiff", "wma": "asf",
-         "png": "image2"}
+         "flac": "flac", "ogg": "ogg", "opus": "opus", "aiff": "aiff", "wma": "asf"}
 
-# id -> label, accepted kinds, filename suffix, binaries needed (any group member).
+# id -> label, accepted kinds, filename suffix.
 TOOLS = {
     "compress": ("Compress", {"image", "video", "audio", "pdf"}, "compressed"),
     "strip-metadata": ("Remove info", {"image", "video", "audio", "pdf"}, "no info"),
@@ -67,6 +84,20 @@ TOOLS = {
     "snapshot": ("Snapshot", {"video"}, "frame"),
     "merge-pdf": ("Merge PDFs", {"pdf"}, "merged"),
     "split-pdf": ("Split pages", {"pdf"}, None),
+}
+# id -> kind -> every program the tool calls for it.
+FFMPEG = ("ffmpeg", "ffprobe")
+PROGRAMS = {
+    "compress": {"image": ("magick",), "video": FFMPEG, "audio": FFMPEG, "pdf": ("gs",)},
+    "strip-metadata": {"image": ("magick",), "video": FFMPEG, "audio": FFMPEG, "pdf": ("qpdf",)},
+    "resize-half": {"image": ("magick",), "video": FFMPEG},
+    "rotate": {"image": ("magick",), "video": FFMPEG, "pdf": ("qpdf",)},
+    "to-grayscale": {"image": ("magick",)},
+    "trim-silence": {"audio": FFMPEG},
+    "extract-audio": {"video": FFMPEG},
+    "snapshot": {"video": FFMPEG},
+    "merge-pdf": {"pdf": ("qpdf",)},
+    "split-pdf": {"pdf": ("qpdf",)},
 }
 ORDER = {
     "image": ["compress", "resize-half", "strip-metadata", "rotate", "to-grayscale"],
@@ -100,41 +131,76 @@ def to_path(arg):
     return path
 
 
+@functools.lru_cache(maxsize=None)
+def identify(path):
+    """(extension, format key) of a file, by the rules of detect_format in bin/peel:
+    a known extension decides; without one the content does, and the format key
+    then serves as the extension. ("", None) when neither says.
+
+    This only picks the tool and the decoder: check_demuxer and the explicit
+    ImageMagick coders still judge the content on their own."""
+    name, ext = path.name.lower(), path.suffix.lower().lstrip(".")
+    for multi in EXT_FORMAT:  # tar.gz and friends: "gz" alone says nothing
+        if "." in multi and name.endswith("." + multi) and len(name) > len(multi) + 1:
+            return multi, EXT_FORMAT[multi]
+    if ext in EXT_FORMAT:
+        return ext, EXT_FORMAT[ext]
+    try:
+        mime = subprocess.run(["file", "-L", "-b", "--mime-type", "--", str(path)], capture_output=True, text=True,
+                              timeout=10, stdin=subprocess.DEVNULL).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return "", None
+    key = MIME_FORMAT.get(mime)
+    return key or "", key
+
+
 def ext_of(path):
-    return path.suffix.lower().lstrip(".")
+    return identify(path)[0]
+
+
+def format_of(path):
+    return identify(path)[1]
 
 
 def kind_of(path):
-    return EXT_KIND.get(ext_of(path))
+    return FORMAT_KIND.get(format_of(path))
 
 
-def need(*binaries):
-    return all(shutil.which(b) for b in binaries)
+def missing_programs(tool_id, kinds):
+    """The programs tool_id needs for files of these kinds that are not installed."""
+    return sorted({p for k in kinds for p in PROGRAMS[tool_id][k] if not shutil.which(p)})
 
 
-def tool_available(tool_id):
-    needs = {
-        "compress": lambda k: need({"image": "magick", "video": "ffmpeg", "audio": "ffmpeg", "pdf": "gs"}[k]),
-        "strip-metadata": lambda k: need({"image": "magick", "video": "ffmpeg", "audio": "ffmpeg", "pdf": "qpdf"}[k]),
-    }
-    return needs.get(tool_id)
+def missing_text(programs):
+    return f"{' and '.join(programs)} {'is' if len(programs) == 1 else 'are'} not installed"
 
 
-def tool_ok(tool_id, kinds, count):
-    """Is tool_id valid for a selection of the given kinds (one per file)?"""
-    label, accepted, _ = TOOLS[tool_id]
-    if not kinds or not all(k in accepted for k in kinds):
-        return False
-    if tool_id == "merge-pdf" and count < 2:
-        return False
-    check = tool_available(tool_id)
-    if check:
-        return all(check(k) for k in set(kinds))
-    bins = {"resize-half": {"image": "magick", "video": "ffmpeg"}, "rotate": {"image": "magick", "video": "ffmpeg", "pdf": "qpdf"},
-            "to-grayscale": {"image": "magick"}, "trim-silence": {"audio": "ffmpeg"},
-            "extract-audio": {"video": "ffmpeg"}, "snapshot": {"video": "ffmpeg"},
-            "merge-pdf": {"pdf": "qpdf"}, "split-pdf": {"pdf": "qpdf"}}[tool_id]
-    return all(need(bins[k]) for k in set(kinds))
+def tool_applies(tool_id, kinds):
+    """Does tool_id fit a selection of the given kinds (one per file)?"""
+    return all(k in TOOLS[tool_id][1] for k in kinds) and (tool_id != "merge-pdf" or len(kinds) > 1)
+
+
+def unknown_type(path, message):
+    """message, or the real reason when the type is unknown because `file` is missing."""
+    if not format_of(path) and not shutil.which("file"):
+        return f"cannot identify the file type: {missing_text(['file'])}"
+    return message
+
+
+def require(tool_id, src):
+    """The kind of src, once tool_id takes it and every program it needs is there."""
+    kind = kind_of(src)
+    if kind not in TOOLS[tool_id][1]:
+        raise ToolError(unknown_type(src, f"{TOOLS[tool_id][0]} does not apply to this file type"))
+    missing = missing_programs(tool_id, [kind])
+    if missing:
+        raise ToolError(missing_text(missing))
+    return kind
+
+
+def require_pdf(src):
+    if kind_of(src) != "pdf":
+        raise ToolError(unknown_type(src, "not a PDF"))
 
 
 # --------------------------------------------------------------- options
@@ -176,8 +242,19 @@ def parse_pages(text):
     return items
 
 
+def count_text(count):
+    return f"{count} page" if count == 1 else f"{count} pages"
+
+
+def no_match(item, count):
+    # Only a word can match nothing ("even" in a one-page PDF): a range is never empty,
+    # and past the end it is refused by page number.
+    return ToolError(f'no page matches "{item[0]}" ({count_text(count)})')
+
+
 def resolve_pages(items, count):
-    """One list of page numbers per item, against a PDF of count pages (at most MAX_REFS in all)."""
+    """One list of page numbers per item, against a PDF of count pages (at most MAX_REFS in all).
+    A selection that matches no page at all is an error; a single item may come back empty."""
     out, total = [], 0
     for first, last, step in items:
         if first in ("odd", "even"):
@@ -187,12 +264,14 @@ def resolve_pages(items, count):
             last = count if last == "end" else last
             top = max(first, last)
             if top > count:
-                raise ToolError(f"page {top} is past the end ({count} pages)")
+                raise ToolError(f"page {top} is past the end ({count_text(count)})")
             pages = range(first, last + 1, step) if first <= last else range(first, last - 1, -step)
         total += len(pages)
         if total > MAX_REFS:
             raise ToolError(f"that selection is more than {MAX_REFS} pages")
         out.append(list(pages))
+    if items and not total:
+        raise no_match(items[0], count)
     return out
 
 
@@ -306,7 +385,7 @@ def plan_split(opts, count):
     elif mode == "parts":
         n, parts = len(flat), opts["split-pdf.parts"]
         if parts > n:
-            raise ToolError(f"only {n} pages to split into {parts} parts")
+            raise ToolError(f"only {count_text(n)} to split into {parts} parts")
         base, extra = divmod(n, parts)
         plan, at = [], 0
         for k in range(parts):
@@ -314,6 +393,9 @@ def plan_split(opts, count):
             plan.append(flat[at:at + size])
             at += size
     elif mode == "ranges":
+        for item, group in zip(items, groups):  # each item is a file, so each must match
+            if not group:
+                raise no_match(item, count)
         plan = groups
     elif mode == "remove":
         gone = set(flat)
@@ -335,12 +417,28 @@ def split_label(pages, index, mode):
     return "selected pages" if mode in ("extract", "remove") else f"part {index}"
 
 
+SUMMARY_MAX = 120
+
+
+def shorten(text):
+    """text within SUMMARY_MAX characters, marked with "…" only when cut."""
+    return text if len(text) <= SUMMARY_MAX else text[:SUMMARY_MAX - 1].rstrip() + "…"
+
+
+def shorten_list(text):
+    """The same for text ending in a "," or "+" list: whole items only, so "12" never reads as "1"."""
+    if len(text) <= SUMMARY_MAX:
+        return text
+    head = text[:SUMMARY_MAX - 2]
+    cut = max(head.rfind(","), head.rfind("+")) + 1
+    return head[:cut] + (" …" if head[cut - 1] == "," else "…")
+
+
 def split_summary(plan):
     descs = ["+".join(page_runs(g).split(",")) if len(g) > 1 else str(g[0]) for g in plan]
     head = "1 PDF" if len(plan) == 1 else f"{len(plan)} PDFs"
     noun = "page " if len(plan) == 1 and len(plan[0]) == 1 else "pages "
-    text = f"{head}: {noun}" + ", ".join(descs)
-    return text if len(text) <= 120 else text[:119].rstrip(", +") + "…"
+    return shorten_list(f"{head}: {noun}" + ", ".join(descs))
 
 
 def pdf_selection(text, src):
@@ -355,6 +453,8 @@ def pdf_pages(src):
     try:
         count = int(subprocess.run(["qpdf", "--show-npages", str(src)], capture_output=True, text=True,
                                    timeout=60, stdin=subprocess.DEVNULL).stdout.strip())
+    except FileNotFoundError:
+        raise ToolError(missing_text(["qpdf"]))
     except (ValueError, OSError, subprocess.TimeoutExpired):
         raise ToolError("cannot read PDF")
     if count < 1:
@@ -397,6 +497,64 @@ def temp_path(directory, ext):
 
 # --------------------------------------------------------------- running
 
+_holding, _held_signal = False, None
+
+
+def on_stop_signal(number, _frame):
+    """Exit through the normal cleanup, which a second signal must not cut short."""
+    global _held_signal
+    if _holding:
+        _held_signal = number
+        return
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    sys.exit(128 + number)
+
+
+@contextlib.contextmanager
+def uninterrupted():
+    """Hold a stop signal back until the block is over, for steps that would otherwise
+    leave something behind that nothing knows about yet (a child, a published file)."""
+    global _holding
+    _holding = True
+    try:
+        yield
+    finally:
+        _holding = False
+        if _held_signal is not None:
+            on_stop_signal(_held_signal, None)
+
+
+def supervised(work):
+    """Run work() in a child process that is told to stop when this one dies.
+
+    Quickshell ends its processes with SIGKILL when the shell restarts, which cannot
+    be caught here; the kernel then sends the child a SIGTERM, and that one can clean up."""
+    libc = ctypes.CDLL(None)
+    stops = [s for s in STOP_SIGNALS if signal.getsignal(s) != signal.SIG_IGN]  # nohup and & stay in force
+    sys.stdout.flush()
+    sys.stderr.flush()
+    parent = os.getpid()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    child = os.fork()
+
+    def forward(number, _frame):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child, number)
+
+    for sig in stops:
+        signal.signal(sig, forward if child else on_stop_signal)
+    if not child:
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+        if os.getppid() != parent:  # it died before the line above
+            sys.exit(128 + signal.SIGTERM)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    if not child:
+        return work()
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    return code if code >= 0 else 128 - code
+
+
 def limited(argv):
     if shutil.which("systemd-run"):
         return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
@@ -409,33 +567,64 @@ def last_line(text):
     return lines[-1][:300] if lines else ""
 
 
-def run(argv, timeout, stdin=None, stdout=None, on_line=None, ok_codes=(0,), cwd=None):
+class Watch:
+    """Reads a child's stderr as it comes and kills the child's group at the timeout.
+
+    Without the reader a chatty program fills the stderr pipe and stops, while
+    its stdout is still being read here; only the end of stderr is kept."""
+
+    def __init__(self, proc, timeout):
+        self.proc, self.tail, self.expired = proc, "", False
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.timer = threading.Timer(timeout, self.expire)
+        self.timer.daemon = True
+        self.reader.start()
+        self.timer.start()
+
+    def read(self):
+        with contextlib.suppress(OSError, ValueError):  # closed under us: the child was killed
+            while chunk := self.proc.stderr.read1(65536):
+                self.tail = (self.tail + chunk.decode(errors="replace"))[-65536:]
+
+    def expire(self):
+        self.expired = True
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.proc.pid, signal.SIGKILL)
+
+    def finish(self):
+        """Wait for the child to end, cut short by expire(). A process it left behind may
+        hold stderr open for ever, so that gets a moment only."""
+        self.proc.wait()
+        self.timer.cancel()
+        self.reader.join(2)
+
+
+def run(argv, timeout, stdin=None, stdout=None, on_line=None, ok_codes=(0,), cwd=None, env=None):
+    proc = watch = None
     try:
-        proc = subprocess.Popen(limited(argv), stdin=stdin or subprocess.DEVNULL,
-                                stdout=stdout or (subprocess.PIPE if on_line else subprocess.DEVNULL),
-                                stderr=subprocess.PIPE, text=on_line is not None,
-                                start_new_session=True, cwd=cwd)
-    except OSError as error:
-        raise ToolError(f"cannot start {argv[0]}: {error.strerror or error}")
-    try:
+        with uninterrupted():
+            try:
+                proc = subprocess.Popen(limited(argv), stdin=stdin or subprocess.DEVNULL,
+                                        stdout=stdout or (subprocess.PIPE if on_line else subprocess.DEVNULL),
+                                        stderr=subprocess.PIPE, start_new_session=True, cwd=cwd, env=env)
+            except OSError as error:
+                raise ToolError(f"cannot start {argv[0]}: {error.strerror or error}")
+        watch = Watch(proc, timeout)
         if on_line:
-            for line in proc.stdout:
+            for line in io.TextIOWrapper(proc.stdout, errors="replace"):
                 on_line(line.rstrip("\n"))
-        _, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        watch.finish()
+    finally:  # still running: SIGTERM/SIGINT, or on_line failed. Do not leave the child writing
+        if watch:
+            watch.timer.cancel()
+        if proc and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    if watch.expired:
         raise ToolError("timed out")
-    except BaseException:  # SIGTERM/SIGINT: do not leave the child writing
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        proc.wait()
-        raise
     if proc.returncode not in ok_codes:
-        err = err if isinstance(err, str) else err.decode(errors="replace")
-        raise ToolError(last_line(err) or f"{argv[0]} exited with {proc.returncode}")
+        raise ToolError(last_line(watch.tail) or f"{argv[0]} exited with {proc.returncode}")
 
 
 def probe(src, entries, stream=None):
@@ -450,7 +639,7 @@ def probe(src, entries, stream=None):
         return ""
 
 
-def check_demuxer(src, is_image=False):
+def check_demuxer(src):
     """Refuse inputs whose real container format can reference other files.
 
     The file name says nothing: clip.mp4 may hold an ffconcat script."""
@@ -458,12 +647,14 @@ def check_demuxer(src, is_image=False):
         proc = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
                                "-show_entries", "format=format_name", "-of", "csv=p=0", f"file:{src}"],
                               capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(missing_text(["ffprobe"]))
     except (OSError, subprocess.TimeoutExpired):
         raise ToolError("cannot identify the media format")
     names = {n.strip() for n in proc.stdout.strip().split(",") if n.strip()}
     if proc.returncode != 0 or not names:
         raise ToolError("cannot identify the media format")
-    bad = names & (UNSAFE_DEMUXERS - ({"image2"} if is_image else set()))
+    bad = names & UNSAFE_DEMUXERS
     if bad:
         raise ToolError(f"unsafe media container ({', '.join(sorted(bad))}); refusing to process")
 
@@ -477,15 +668,15 @@ def probe_duration(src):
 
 # --------------------------------------------------------------- engines
 
-def run_magick(src, ext, ops, out_ext, tmp):
-    coder_in, coder_out = IMAGE_CODER[ext], IMAGE_CODER[out_ext]
-    argv = ["magick", f"{coder_in}:-"]
-    if ext == "gif":
+def run_magick(src, fmt, ops, tmp):
+    coder = IMAGE_CODER[fmt]
+    argv = ["magick", f"{coder}:-"]
+    if fmt == "gif":
         argv.append("-coalesce")
     argv += ["-auto-orient"] + ops
-    if ext == "gif":
+    if fmt == "gif":
         argv += ["-layers", "Optimize"]
-    argv.append(f"{coder_out}:-")
+    argv.append(f"{coder}:-")
     with open(src, "rb") as fin, open(tmp, "wb") as fout:
         run(argv, TIMEOUT_SECONDS["magick"], stdin=fin, stdout=fout)
 
@@ -507,26 +698,26 @@ def run_ffmpeg(src, pre, post, muxer, tmp, report=None, duration=None):
     run(argv, TIMEOUT_SECONDS["ffmpeg"], on_line=on_line)
 
 
-def video_codec_args(out_ext, crf, abr, opus="96k"):
-    if out_ext == "webm":
+def video_codec_args(out, crf, abr, opus="96k"):
+    if out == "webm":
         return ["-c:v", "libvpx-vp9", "-crf", str(crf), "-b:v", "0", "-row-mt", "1",
                 "-c:a", "libopus", "-b:a", opus]
     args = ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", abr]
-    if out_ext in ("mp4", "m4v", "mov"):
+    if out in ("mp4", "mov"):
         args += ["-movflags", "+faststart"]
     return args
 
 
-def video_out_ext(ext):
-    return "mp4" if ext in ("avi", "wmv") else ext
+def video_out_format(fmt):
+    return "mp4" if fmt in ("avi", "wmv") else fmt
 
 
-def audio_lossy_args(ext, quality_high=True):
+def audio_args(fmt):
     return {"mp3": ["-c:a", "libmp3lame", "-q:a", "2"], "m4a": ["-c:a", "aac", "-b:a", "192k"],
             "ogg": ["-c:a", "libvorbis", "-q:a", "5"], "opus": ["-c:a", "libopus", "-b:a", "128k"],
             "wav": ["-c:a", "pcm_s16le"], "flac": ["-c:a", "flac"], "aiff": ["-c:a", "pcm_s16be"],
-            "wma": ["-c:a", "wmav2", "-b:a", "192k"]}[ext]
+            "wma": ["-c:a", "wmav2", "-b:a", "192k"]}[fmt]
 
 
 VMAP = ["-map", "0:v:0", "-map", "0:a?", "-sn", "-dn", "-map_metadata", "0"]
@@ -541,83 +732,86 @@ COMPRESS = {  # level -> (image quality, max side, video crf, aac/mp3 bitrate, o
 }
 
 
-def do_compress(src, kind, ext, tmp, report, opts):
+def do_compress(src, kind, fmt, tmp, report, opts):
     quality, side, crf, abr, opus, gs_preset = COMPRESS[opts["compress.level"]]
     if kind == "image":
-        run_magick(src, ext, ["-strip", "-resize", f"{side}x{side}>", "-quality", str(quality)], ext, tmp)
+        run_magick(src, fmt, ["-strip", "-resize", f"{side}x{side}>", "-quality", str(quality)], tmp)
     elif kind == "video":
-        out = video_out_ext(ext)
+        out = video_out_format(fmt)
         run_ffmpeg(src, [], VMAP + ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
                    + video_codec_args(out, crf + 10 if out == "webm" else crf, abr, opus), MUXER[out], tmp, report)
     elif kind == "audio":
-        codec = None if ext not in LOSSY_AUDIO else {"mp3": ["-c:a", "libmp3lame", "-b:a", abr], "opus": ["-c:a", "libopus", "-b:a", opus],
+        codec = None if fmt not in LOSSY_AUDIO else {"mp3": ["-c:a", "libmp3lame", "-b:a", abr], "opus": ["-c:a", "libopus", "-b:a", opus],
                  "ogg": ["-c:a", "libopus", "-b:a", opus], "m4a": ["-c:a", "aac", "-b:a", abr],
-                 "wma": ["-c:a", "wmav2", "-b:a", abr]}[ext]
+                 "wma": ["-c:a", "wmav2", "-b:a", abr]}[fmt]
         if not codec:
             raise Skip("lossless audio, nothing to compress")
         run_ffmpeg(src, [], ["-vn", "-sn", "-dn", "-map", "0:a:0", "-map_metadata", "0"] + codec,
-                   MUXER[ext], tmp, report)
+                   MUXER[fmt], tmp, report)
     else:
-        run(["gs", "-sDEVICE=pdfwrite", f"-dPDFSETTINGS={gs_preset}", "-dCompatibilityLevel=1.5", "-dSAFER",
-             "-dBATCH", "-dNOPAUSE", "-dQUIET", f"-sOutputFile={tmp.name}", "-f", str(src)],
-            TIMEOUT_SECONDS["gs"], cwd=tmp.parent)  # % in a directory path would be a gs format
+        with tempfile.TemporaryDirectory(prefix="peel-gs-") as scratch:  # a stopped gs leaves its temp files
+            run(["gs", "-sDEVICE=pdfwrite", f"-dPDFSETTINGS={gs_preset}", "-dCompatibilityLevel=1.5", "-dSAFER",
+                 "-dBATCH", "-dNOPAUSE", "-dQUIET", f"-sOutputFile={tmp.name}", "-f", str(src)],
+                TIMEOUT_SECONDS["gs"], env=dict(os.environ, TMPDIR=scratch), cwd=tmp.parent)  # % in a directory path would be a gs format
 
 
-def do_strip(src, kind, ext, tmp, report, opts):
+def do_strip(src, kind, fmt, tmp, report, opts):
     if kind == "image":
-        run_magick(src, ext, ["-strip"], ext, tmp)
+        run_magick(src, fmt, ["-strip"], tmp)
     elif kind == "pdf":
         # Copying only the pages leaves the Info dictionary and XMP behind.
         run(["qpdf", "--empty", "--pages", str(src), "--", str(tmp)], TIMEOUT_SECONDS["qpdf"], ok_codes=(0, 3))
     else:
         run_ffmpeg(src, [], ["-map", "0", "-map_metadata", "-1", "-map_chapters", "-1",
                              "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact",
-                             "-c", "copy"], MUXER[ext], tmp, report)
+                             "-c", "copy"], MUXER[fmt], tmp, report)
 
 
-RESIZE_NUM = {25: "8", 50: "4", 75: "8/3"}  # video: iw/NUM
+def even_scale(percent):
+    """ffmpeg filter: percent of the size, each side rounded down to even but never to 0
+    (0 means "same as the input" to scale)."""
+    return ":".join(f"'max(2,trunc({side}*{percent}/200)*2)'" for side in ("iw", "ih"))
 
 
-def do_resize(src, kind, ext, tmp, report, opts):
+def do_resize(src, kind, fmt, tmp, report, opts):
     scale = opts["resize-half.scale"]
     if kind == "image":
-        run_magick(src, ext, ["-resize", f"{scale}%"], ext, tmp)
+        run_magick(src, fmt, ["-resize", f"{scale}%"], tmp)
     else:
-        out = video_out_ext(ext)
-        div = RESIZE_NUM[scale]
-        run_ffmpeg(src, [], VMAP + ["-vf", f"scale=trunc(iw/{div})*2:trunc(ih/{div})*2"]
+        out = video_out_format(fmt)
+        run_ffmpeg(src, [], VMAP + ["-vf", f"scale={even_scale(scale)}"]
                    + video_codec_args(out, 32 if out == "webm" else 23, "160k"), MUXER[out], tmp, report)
 
 
 TRANSPOSE = {90: "transpose=1", 180: "transpose=1,transpose=1", 270: "transpose=2"}
 
 
-def do_rotate(src, kind, ext, tmp, report, opts):
+def do_rotate(src, kind, fmt, tmp, report, opts):
     angle = opts["rotate.angle"]
     if kind == "image":
-        run_magick(src, ext, ["-rotate", str(angle)], ext, tmp)
+        run_magick(src, fmt, ["-rotate", str(angle)], tmp)
     elif kind == "pdf":
         selection = pdf_selection(opts.get("rotate.pages", ""), src)
         spec = f"--rotate=+{angle}" + (f":{page_runs(selection)}" if selection else "")
         run(["qpdf", spec, str(src), str(tmp)], TIMEOUT_SECONDS["qpdf"], ok_codes=(0, 3))
     else:
-        out = video_out_ext(ext)
+        out = video_out_format(fmt)
         run_ffmpeg(src, [], VMAP + ["-vf", f"{TRANSPOSE[angle]},pad=ceil(iw/2)*2:ceil(ih/2)*2"]
                    + video_codec_args(out, 32 if out == "webm" else 23, "160k"), MUXER[out], tmp, report)
 
 
-def do_gray(src, kind, ext, tmp, report, opts):
-    run_magick(src, ext, ["-colorspace", "Gray"], ext, tmp)
+def do_gray(src, kind, fmt, tmp, report, opts):
+    run_magick(src, fmt, ["-colorspace", "Gray"], tmp)
 
 
-def do_trim(src, kind, ext, tmp, report, opts):
+def do_trim(src, kind, fmt, tmp, report, opts):
     edge = f"silenceremove=start_periods=1:start_threshold={opts['trim-silence.threshold']}dB:start_silence=0.05"
     run_ffmpeg(src, [], ["-vn", "-sn", "-dn", "-map", "0:a:0", "-map_metadata", "0",
-                         "-af", f"{edge},areverse,{edge},areverse"] + audio_lossy_args(ext),
-               MUXER[ext], tmp, report)
+                         "-af", f"{edge},areverse,{edge},areverse"] + audio_args(fmt),
+               MUXER[fmt], tmp, report)
 
 
-def do_extract_audio(src, kind, ext, tmp, report, opts):
+def do_extract_audio(src, kind, fmt, tmp, report, opts):
     codec = probe(src, "stream=codec_name", "a:0")
     if not codec:
         raise ToolError("no audio track")
@@ -626,44 +820,55 @@ def do_extract_audio(src, kind, ext, tmp, report, opts):
                "ipod", tmp, report)
 
 
-def do_snapshot(src, kind, ext, tmp, report, opts):
+def do_snapshot(src, kind, fmt, tmp, report, opts):
     duration = probe_duration(src)
     at = min(duration * opts["snapshot.at"] / 100, max(0.0, duration - 0.1))
     run_ffmpeg(src, ["-ss", f"{at:.3f}"], ["-map", "0:v:0", "-frames:v", "1", "-c:v", "png", "-update", "1"],
                "image2", tmp, None, duration=0)
 
 
+def same_ext(kind, fmt, ext):
+    return ext
+
+
+def encoded_ext(kind, fmt, ext):
+    """The source's extension, unless re-encoding moves the video to another container."""
+    return ext if kind != "video" or video_out_format(fmt) == fmt else video_out_format(fmt)
+
+
 # id -> (function, output ext function)
 SIMPLE = {
-    "compress": (do_compress, lambda k, e: video_out_ext(e) if k == "video" else e),
-    "strip-metadata": (do_strip, lambda k, e: e),
-    "resize-half": (do_resize, lambda k, e: video_out_ext(e) if k == "video" else e),
-    "rotate": (do_rotate, lambda k, e: video_out_ext(e) if k == "video" else e),
-    "to-grayscale": (do_gray, lambda k, e: e),
-    "trim-silence": (do_trim, lambda k, e: e),
-    "extract-audio": (do_extract_audio, lambda k, e: "m4a"),
-    "snapshot": (do_snapshot, lambda k, e: "png"),
+    "compress": (do_compress, encoded_ext),
+    "strip-metadata": (do_strip, same_ext),
+    "resize-half": (do_resize, encoded_ext),
+    "rotate": (do_rotate, encoded_ext),
+    "to-grayscale": (do_gray, same_ext),
+    "trim-silence": (do_trim, same_ext),
+    "extract-audio": (do_extract_audio, lambda k, f, e: "m4a"),
+    "snapshot": (do_snapshot, lambda k, f, e: "png"),
 }
 
 
-def run_simple(tool_id, src, report, outdir=None, opts=None):
-    kind = kind_of(src)
-    if kind not in TOOLS[tool_id][1]:
-        raise ToolError(f"{TOOLS[tool_id][0]} does not apply to this file type")
-    if not tool_ok(tool_id, [kind], 1):
-        raise ToolError("required program is not installed")
+def suffix_of(tool_id, opts):
+    if tool_id == "resize-half" and opts["resize-half.scale"] != 50:
+        return f"{opts['resize-half.scale']}%"
+    return TOOLS[tool_id][2]
+
+
+def run_simple(tool_id, src, report, outdir, opts):
+    kind, fmt = require(tool_id, src), format_of(src)
     directory = outdir or src.parent
     if not os.access(directory, os.W_OK):
         raise ToolError(f"cannot write to {directory}")
     if kind in ("video", "audio"):
-        check_demuxer(src, False)
+        check_demuxer(src)
     func, out_ext_fn = SIMPLE[tool_id]
-    out_ext = out_ext_fn(kind, ext_of(src))
-    suffix = TOOLS[tool_id][2]
+    out_ext = out_ext_fn(kind, fmt, ext_of(src))
+    suffix = suffix_of(tool_id, opts)
     stem = f"{src.stem} ({suffix})" if suffix else src.stem
     tmp = temp_path(directory, out_ext)
     try:
-        func(src, kind, ext_of(src), tmp, report, opts or {})
+        func(src, kind, fmt, tmp, report, opts)
         if not tmp.exists() or tmp.stat().st_size == 0:
             raise ToolError("tool produced no output")
         return [publish(tmp, directory, stem, out_ext)]
@@ -683,8 +888,7 @@ def make_folder(directory, stem):
 
 
 def run_split(src, report, outdir, opts):
-    if kind_of(src) != "pdf":
-        raise ToolError("Split pages only applies to PDFs")
+    require("split-pdf", src)
     directory = outdir or src.parent
     if not os.access(directory, os.W_OK):
         raise ToolError(f"cannot write to {directory}")
@@ -693,7 +897,8 @@ def run_split(src, report, outdir, opts):
     made, folder = [], None
     try:
         if opts["split-pdf.folder"] and len(plan) > 1:
-            folder = make_folder(directory, src.stem)
+            with uninterrupted():
+                folder = make_folder(directory, src.stem)
             directory = folder
         for index, pages in enumerate(plan, 1):
             tmp = temp_path(directory, "pdf")
@@ -703,26 +908,32 @@ def run_split(src, report, outdir, opts):
                     TIMEOUT_SECONDS["qpdf"], ok_codes=(0, 3))
                 if not tmp.exists() or tmp.stat().st_size == 0:
                     raise ToolError("tool produced no output")
-                made.append(publish(tmp, directory, f"{src.stem} ({split_label(pages, index, mode)})", "pdf"))
+                with uninterrupted():
+                    made.append(publish(tmp, directory, f"{src.stem} ({split_label(pages, index, mode)})", "pdf"))
             finally:
                 tmp.unlink(missing_ok=True)
             report(index / len(plan) * 100)
     except BaseException:
-        for path in made:
-            path.unlink(missing_ok=True)
-        if folder:
-            try:
-                folder.rmdir()
-            except OSError:
-                pass
+        with uninterrupted():
+            for path in made:
+                path.unlink(missing_ok=True)
+            if folder:
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
         raise
     return made
 
 
 def plan_merge(sources, opts):
     """qpdf pieces [(path, [pages])] and a summary, for the merge options.
-    Per-file selections count together against MAX_REFS; errors name the file."""
-    chosen, total_refs, counts = [], 0, []
+    Per-file selections count together against MAX_REFS (a file taken whole does not count);
+    errors name the file."""
+    missing = missing_programs("merge-pdf", ["pdf"])
+    if missing:
+        raise ToolError(missing_text(missing))
+    chosen, total_refs = [], 0
     for position, src in enumerate(sources, 1):
         try:
             count = pdf_pages(src)
@@ -738,14 +949,13 @@ def plan_merge(sources, opts):
         except ToolError as error:
             raise ToolError(f"{src.name}: {error}")
         chosen.append(pages)
-        counts.append(count)
     total = sum(len(p) for p in chosen)
     if opts["merge-pdf.mode"] == "append":
         pieces = list(zip(sources, chosen))
         return pieces, f"1 PDF, {total} pages from {len(sources)} files"
     base, at = chosen[0], opts["merge-pdf.at"]
     if at > len(base):
-        raise ToolError(f"page {at} is past the end of {sources[0].name} ({len(base)} pages)")
+        raise ToolError(f"page {at} is past the end of {sources[0].name} ({count_text(len(base))})")
     pieces = [(sources[0], base[:at])] + list(zip(sources[1:], chosen[1:])) + [(sources[0], base[at:])]
     pieces = [(src, pages) for src, pages in pieces if pages]
     inserted = total - len(base)
@@ -753,10 +963,7 @@ def plan_merge(sources, opts):
     return pieces, f"1 PDF, {total} pages: {inserted} inserted {where} of {sources[0].name}"
 
 
-def run_merge(sources, outdir=None, pieces=None):
-    first = sources[0]
-    if pieces is None:
-        pieces = [(s, list(range(1, pdf_pages(s) + 1))) for s in sources]
+def run_merge(first, outdir, pieces):
     directory = outdir or first.parent
     if not os.access(directory, os.W_OK):
         raise ToolError(f"cannot write to {directory}")
@@ -781,17 +988,29 @@ def emit(enabled, **event):
         print(json.dumps(event), flush=True)
 
 
+def plain_body(text):
+    """text for a notification body, which daemons read as markup. Same as plain_body in
+    bin/peel, which explains the word joiner and the doubled backslashes."""
+    text = html.escape(re.sub(r"[<&](?=[A-Za-z#/])", "\\g<0>\u2060", text), quote=False)
+    return text.replace("\\", "\\\\")
+
+
 def notify(title, body):
+    """body may carry file names and error text; the summary is plain text everywhere."""
     if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "-a", "Peel", "--", title, body],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["notify-send", "-a", "Peel", "--", title, plain_body(body)], timeout=10,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def peel_config():
-    """`peel config --json` once per run (None when unavailable); bin/peel owns the format."""
+def peel_config(show_warnings=False):
+    """`peel config --json` once per run (None when unavailable); bin/peel owns the format,
+    and its warnings say why a setting (a relative output folder, say) was dropped."""
     try:
         proc = subprocess.run([str(PEEL), "config", "--json"], capture_output=True, text=True,
                               timeout=30, stdin=subprocess.DEVNULL)
+        if show_warnings:
+            sys.stderr.write(proc.stderr)
         data = json.loads(proc.stdout)
         return data if isinstance(data, dict) else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -799,16 +1018,17 @@ def peel_config():
 
 
 def output_dir(progress, config):
-    """The configured output folder, or None for beside the source; warns once on fallback."""
+    """(folder, warning): the configured output folder, or None for beside the source;
+    warns once on fallback."""
     try:
         output = config["config"]["output"]
         location, folder = output["location"], output["folder"]
     except (KeyError, TypeError):
-        return None
+        return None, ""
     if location != "folder":
-        return None
-    if folder and os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK):
-        return Path(folder)
+        return None, ""
+    if folder and os.path.isabs(folder) and os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK):
+        return Path(folder), ""
     message = (f"output folder {folder} is missing or not writable; "
                "saving next to the originals instead" if folder else
                "no output folder is set; saving next to the originals instead")
@@ -816,17 +1036,25 @@ def output_dir(progress, config):
         emit(progress, event="warning", message=message)
     else:
         print(f"peel-tool: {message}", file=sys.stderr)
-    return None
+    return None, message
 
 
 def available_tools(paths):
+    """The tools that can run on all of paths, and the missing programs that rule out others."""
     kinds = []
     for p in paths:
         kind = kind_of(p)
         if not kind:
-            raise ToolError(f"unsupported file type: {p.name}")
+            raise ToolError(unknown_type(p, f"unsupported file type: {p.name}"))
         kinds.append(kind)
-    return [t for t in ORDER[kinds[0]] if tool_ok(t, kinds, len(kinds))]
+    tools, missing = [], set()
+    for tool_id in ORDER[kinds[0]]:
+        if tool_applies(tool_id, kinds):
+            gone = missing_programs(tool_id, kinds)
+            missing.update(gone)
+            if not gone:
+                tools.append(tool_id)
+    return tools, sorted(missing)
 
 
 def asks(tool_id, ask):
@@ -834,16 +1062,19 @@ def asks(tool_id, ask):
 
 
 def cmd_targets(args, as_json):
-    tools = available_tools([to_path(a) for a in args])
+    tools, missing = available_tools([to_path(a) for a in args])
     if as_json:
         config = peel_config()
         ask = saved_ask(config)
         needs_pages = resolve_options("split-pdf", [], config)["split-pdf.mode"] in ("ranges", "extract", "remove")
         print(json.dumps({"tools": [{"id": t, "label": TOOLS[t][0], "options": tool_option_keys(t),
                                      "ask": asks(t, ask) or (t == "split-pdf" and needs_pages)}
-                                    for t in tools]}))
+                                    for t in tools],
+                          "missing": missing}))
     else:
         print(" ".join(tools))
+        if missing:
+            print(f"peel-tool: {missing_text(missing)}", file=sys.stderr)
 
 
 def cmd_info(args, as_json):
@@ -854,8 +1085,8 @@ def cmd_info(args, as_json):
         if info["kind"] == "pdf":
             try:
                 info["pages"] = pdf_pages(path)
-            except ToolError:
-                pass
+            except ToolError as error:
+                info["error"] = str(error)
         files.append(info)
     if as_json:
         print(json.dumps({"files": files}))
@@ -864,12 +1095,12 @@ def cmd_info(args, as_json):
             print(f["path"], f["kind"], f.get("pages", ""))
 
 
-def describe(tool_id, opts, kind=None):
+def describe(tool_id, opts, kind):
     if tool_id == "compress":
         return f"Compress, {opts['compress.level']}"
     if tool_id == "rotate":
-        extra = f", pages {opts['rotate.pages'].strip()}" if kind == "pdf" and opts["rotate.pages"].strip() else ""
-        return f"Rotate {opts['rotate.angle']}°{extra}"
+        pages = "".join(opts["rotate.pages"].split()).replace(",", ", ") if kind == "pdf" else ""
+        return shorten_list(f"Rotate {opts['rotate.angle']}°" + (f", pages {pages}" if pages else ""))
     if tool_id == "resize-half":
         return f"Resize to {opts['resize-half.scale']}%"
     if tool_id == "snapshot":
@@ -895,8 +1126,7 @@ def cmd_check(tool_id, opt_args, args):
             for arg in args:
                 try:
                     src = to_path(arg)
-                    if kind_of(src) != "pdf":
-                        raise ToolError("not a PDF")
+                    require_pdf(src)
                 except ToolError as error:
                     raise ToolError(f"{Path(arg).name}: {error}")
                 sources.append(src)
@@ -905,14 +1135,12 @@ def cmd_check(tool_id, opt_args, args):
             _, summary = plan_merge(sources, opts)
         except ToolError as error:
             return {**bad, "error": str(error)}
-        return {"ok": True, "error": "", "outputs": 1, "summary": summary[:120]}
-    for index, arg in enumerate(args):
+        return {"ok": True, "error": "", "outputs": 1, "summary": shorten(summary)}
+    for arg in args:
         try:
             src = to_path(arg)
-            kind = kind_of(src)
-            if not tool_ok(tool_id, [kind], 1):
-                raise ToolError(f"{TOOLS[tool_id][0]} does not apply to this file type")
-            if tool_id == "compress" and kind == "audio" and ext_of(src) not in LOSSY_AUDIO:
+            kind = require(tool_id, src)
+            if tool_id == "compress" and kind == "audio" and format_of(src) not in LOSSY_AUDIO:
                 raise ToolError("lossless audio, nothing to compress")
             if tool_id == "rotate" and kind == "pdf":
                 pdf_selection(opts["rotate.pages"], src)
@@ -926,26 +1154,25 @@ def cmd_check(tool_id, opt_args, args):
         except ToolError as error:
             return {**bad, "error": f"{Path(arg).name}: {error}"}
         summary = summary or text
-    return {"ok": True, "error": "", "outputs": outputs, "summary": summary[:120]}
+    return {"ok": True, "error": "", "outputs": outputs, "summary": summary}
 
 
 def cmd_run(tool_id, args, progress, want_notify, opt_args=()):
     if tool_id not in TOOLS:
         raise ToolError(f"unknown tool: {tool_id}")
-    config = peel_config()
+    config = peel_config(show_warnings=True)
     opts = resolve_options(tool_id, opt_args, config, len(args))  # validated before any work starts
     label = TOOLS[tool_id][0]
     outputs, failures, skipped = [], [], 0
     total = len(args)
-    outdir = output_dir(progress, config)
+    outdir, warning = output_dir(progress, config)
 
     if tool_id == "merge-pdf":
         sources = []
         for index, arg in enumerate(args):
             try:
                 src = to_path(arg)
-                if kind_of(src) != "pdf":
-                    raise ToolError("not a PDF")
+                require_pdf(src)
                 sources.append(src)
             except ToolError as error:
                 failures.append((arg, str(error)))
@@ -956,12 +1183,15 @@ def cmd_run(tool_id, args, progress, want_notify, opt_args=()):
             emit(progress, event="start", index=0, total=1, file=str(sources[0]))
             try:
                 pieces, _ = plan_merge(sources, opts)
-                result = run_merge(sources, outdir, pieces)
+                result = run_merge(sources[0], outdir, pieces)
                 outputs.append(result)
-                emit(progress, event="done", index=0, file=str(sources[0]), output=str(result))
+                emit(progress, event="done", index=0, file=str(sources[0]), output=str(result),
+                     outputs=[str(result)])
                 if not progress:
                     print(result)
-            except ToolError as error:
+            except BrokenPipeError:  # nobody reads our output any more
+                raise
+            except (ToolError, OSError) as error:
                 failures.append((str(sources[0]), str(error)))
                 emit(progress, event="error", index=0, file=str(sources[0]), message=str(error))
     else:
@@ -979,8 +1209,6 @@ def cmd_run(tool_id, args, progress, want_notify, opt_args=()):
 
             try:
                 if tool_id == "split-pdf":
-                    if not tool_ok(tool_id, [kind_of(src)], 1):
-                        raise ToolError("Split pages only applies to PDFs")
                     results = run_split(src, report, outdir, opts)
                 else:
                     results = run_simple(tool_id, src, report, outdir, opts)
@@ -988,6 +1216,8 @@ def cmd_run(tool_id, args, progress, want_notify, opt_args=()):
                 skipped += 1
                 emit(progress, event="skipped", index=index, file=str(src), reason=str(why))
                 continue
+            except BrokenPipeError:  # nobody reads our output any more
+                raise
             except (ToolError, OSError) as error:
                 failures.append((str(src), str(error)))
                 emit(progress, event="error", index=index, file=str(src), message=str(error))
@@ -1004,13 +1234,14 @@ def cmd_run(tool_id, args, progress, want_notify, opt_args=()):
         print(f"peel-tool: {Path(src).name}: {message}", file=sys.stderr)
 
     if want_notify:
+        note = f"\nNote: {warning}" if warning else ""
         if failures and not outputs:
             notify(f"{label} failed", failures[0][1])
         elif failures:
-            notify(f"{label}: {len(outputs)} done", f"{len(failures)} failed: {failures[0][1]}")
+            notify(f"{label}: {len(outputs)} done", f"{len(failures)} failed: {failures[0][1]}{note}")
         elif outputs:
             body = outputs[0].name if len(outputs) == 1 else f"{len(outputs)} files in {outputs[0].parent}"
-            notify(f"{label} done", body)
+            notify(f"{label} done", body + note)
         elif skipped:
             notify(f"{label}: nothing to do", "skipped")
     return 1 if failures else 0
@@ -1040,25 +1271,41 @@ def parser():
     return p
 
 
-def main(argv):
-    args = parser().parse_args(argv)
-    for sig in (signal.SIGTERM, signal.SIGINT):  # exit through the normal cleanup
-        signal.signal(sig, lambda number, frame: sys.exit(128 + number))
+def execute(args):
+    if args.command == "targets":
+        cmd_targets(args.files, args.json)
+        return 0
+    if args.command == "info":
+        cmd_info(args.files, args.json)
+        return 0
+    if args.command == "check":
+        result = cmd_check(args.tool, args.opt, args.files)
+        print(json.dumps(result) if args.json else (result["summary"] or result["error"]))
+        return 0
+    return cmd_run(args.tool, args.files, args.progress, args.notify, args.opt)
+
+
+def dispatch(args):
     try:
-        if args.command == "targets":
-            cmd_targets(args.files, args.json)
-            return 0
-        if args.command == "info":
-            cmd_info(args.files, args.json)
-            return 0
-        if args.command == "check":
-            result = cmd_check(args.tool, args.opt, args.files)
-            print(json.dumps(result) if args.json else (result["summary"] or result["error"]))
-            return 0
-        return cmd_run(args.tool, args.files, args.progress, args.notify, args.opt)
+        code = execute(args)
+        sys.stdout.flush()  # here, where a closed reader is still handled
+        return code
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # for the flush at exit
+        return 128 + signal.SIGPIPE
     except ToolError as error:
         print(f"peel-tool: {error}", file=sys.stderr)
         return 1
+
+
+def main(argv):
+    if sys.stdout is None:  # started with it closed
+        sys.stdout = open(os.devnull, "w")
+    sys.stdout.reconfigure(errors="surrogateescape")  # names that are not UTF-8 come out as they are
+    args = parser().parse_args(argv)
+    if args.command == "run":
+        return supervised(lambda: dispatch(args))
+    return dispatch(args)
 
 
 if __name__ == "__main__":

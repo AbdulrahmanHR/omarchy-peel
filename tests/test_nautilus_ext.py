@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXT = os.path.join(HERE, "..", "nautilus", "peel.py")
@@ -36,8 +37,11 @@ class FakeMenu:
 
 
 class FakeFile:
-    def __init__(self, path, scheme="file", directory=False):
-        self.path, self.scheme, self.directory = path, scheme, directory
+    def __init__(self, path, scheme="file", directory=False, mime="application/octet-stream"):
+        self.path, self.scheme, self.directory, self.mime = path, scheme, directory, mime
+
+    def get_mime_type(self):
+        return self.mime
 
     def get_uri_scheme(self):
         return self.scheme
@@ -103,6 +107,57 @@ class NautilusExtTest(unittest.TestCase):
         self.assertEqual(self.ext.get_file_items([FakeFile(self.tmp, directory=True)]), [])
         self.assertEqual(self.ext.get_file_items([FakeFile(self.txt)]), [])
         self.assertEqual(self.ext.get_file_items([FakeFile(self.png, scheme="smb")]), [])
+
+    def activated(self, items, label="WebP"):
+        """The files a menu entry passes to peel, or None when it starts nothing."""
+        entry = next(i for i in items[0].submenu.items if i.label == label)
+        calls = []
+        with mock.patch.object(self.mod.subprocess, "Popen", lambda argv, **kw: calls.append(argv)):
+            entry.activate()
+        return calls[0][calls[0].index("--") + 1:] if calls else None
+
+    def test_mixed_selection_converts_only_what_it_can(self):
+        gone = os.path.join(self.tmp, "gone.png")
+        items = self.ext.get_file_items([
+            FakeFile(self.tmp, directory=True), FakeFile(self.txt), FakeFile(self.png),
+            FakeFile("/elsewhere/b.png", scheme="sftp"), FakeFile(gone)])
+        self.assertEqual(items[0].label, "Convert 1 of 5 to")
+        self.assertEqual(self.activated(items), [self.png])
+
+    def test_folder_named_like_a_file_is_left_out(self):
+        folder = os.path.join(self.tmp, "folder.png")
+        os.mkdir(folder)
+        self.addCleanup(os.rmdir, folder)
+        # is_directory() can lag behind; the disk decides
+        self.assertEqual(self.ext.get_file_items([FakeFile(folder)]), [])
+        self.assertEqual(self.activated(self.ext.get_file_items([FakeFile(folder), FakeFile(self.png)])),
+                         [self.png])
+
+    def test_no_local_path(self):
+        self.assertEqual(self.ext.get_file_items([FakeFile(None)]), [])
+
+    def test_no_common_format_no_items(self):
+        archive = os.path.join(self.tmp, "a.tar")
+        with open(archive, "wb") as f:
+            f.write(bytes(10240))
+        self.assertEqual(self.ext.get_file_items([FakeFile(self.png), FakeFile(archive)]), [])
+
+    def test_file_gone_before_the_click(self):
+        copy = os.path.join(self.tmp, "copy.png")
+        shutil.copy(self.png, copy)
+        both = self.ext.get_file_items([FakeFile(copy), FakeFile(self.png)])
+        alone = self.ext.get_file_items([FakeFile(copy)])
+        os.unlink(copy)
+        self.assertEqual(self.activated(both), [self.png])
+        self.assertIsNone(self.activated(alone))
+
+    def test_mixed_cache_spares_peel(self):
+        calls = []
+        real = self.mod.subprocess.run
+        with mock.patch.object(self.mod.subprocess, "run", lambda *a, **k: (calls.append(a), real(*a, **k))[1]):
+            for _ in range(2):
+                self.ext.get_file_items([FakeFile(self.png), FakeFile(self.txt)])
+        self.assertEqual(len(calls), 2)  # everything, then without the unsupported file
 
     def test_no_peel_no_items(self):
         self.mod.find_peel = lambda: None

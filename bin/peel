@@ -17,6 +17,9 @@ path) or pandoc, PDFs through poppler, archives are unpacked into a
 private temp directory, checked for escapes, and packed again.
 """
 
+import contextlib
+import html
+import io
 import json
 import lzma
 import os
@@ -29,6 +32,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import urllib.parse
 import zipfile
 import zlib
@@ -57,7 +62,7 @@ TIMEOUT_SECONDS = {"magick": 600, "rsvg": 300, "ffmpeg": 4 * 3600, "soffice": 90
                    "pandoc": 300, "poppler": 900, "pdf2docx": 900, "archive": 3600}
 
 # Executables each engine needs; a target is only offered when they exist.
-# (The archive engine decides per pair, see archive_tools.)
+# (Archives and SVG decide per pair, see route_tools.)
 ENGINE_TOOLS = {"magick": ["magick"], "rsvg": ["rsvg-convert"], "ffmpeg": ["ffmpeg", "ffprobe"],
                 "soffice": ["soffice", "bwrap"], "soffice-raster": ["soffice", "bwrap", "pdftoppm"],
                 "pandoc": ["pandoc"], "poppler-raster": ["pdftoppm"], "poppler-text": ["pdftotext"], "pdf2docx": ["pdf2docx"]}
@@ -117,25 +122,38 @@ def detect_format(path):
     if key:
         return key
     try:
-        mime = subprocess.run(["file", "-b", "--mime-type", "--", str(path)],
+        mime = subprocess.run(["file", "-L", "-b", "--mime-type", "--", str(path)],
                               capture_output=True, text=True, timeout=10).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError as error:
+        raise PeelError(f"cannot identify {path.name}: {cannot_run('file', error)}")
+    except subprocess.TimeoutExpired:
         return None
     return MIME_INDEX.get(mime)
 
 
 def archive_tools(src_key, out_key):
-    """Tools needed for one archive repack: any of the readers, one writer."""
-    reader = [["bsdtar"]] + ([["7z"]] if src_key in SEVENZ_INPUTS else [])
-    return reader, ["7z"] if out_key == "7z" else ["bsdtar"]
+    """Tools needed for one archive repack. 7z and rar need 7z even when
+    bsdtar can unpack them: only 7z lists their unpacked size beforehand."""
+    reader = "7z" if src_key in SEVENZ_INPUTS else "bsdtar"
+    writer = "7z" if out_key == "7z" else "bsdtar"
+    return [reader] if reader == writer else [reader, writer]
 
 
-def route_available(route, src_key, out_key):
+def rsvg_direct(out_key, settings):
+    """Is rsvg-convert's own output final? PDF stays vector, and a PNG at
+    natural size is done: rsvg-convert copies no metadata into it, so there is
+    nothing to strip. Everything else goes through ImageMagick afterwards."""
+    return out_key == "pdf" or (out_key == "png" and not settings["image.maxSide"])
+
+
+def route_tools(route, src_key, out_key, settings):
+    """Every program the route runs for this pair and these settings."""
     if route["engine"] == "archive":
-        readers, writer = archive_tools(src_key, out_key)
-        return (any(all(shutil.which(t) for t in r) for r in readers)
-                and all(shutil.which(t) for t in writer))
-    return all(shutil.which(t) for t in ENGINE_TOOLS[route["engine"]])
+        return archive_tools(src_key, out_key)
+    tools = ENGINE_TOOLS[route["engine"]]
+    if route["engine"] == "rsvg" and not rsvg_direct(out_key, settings):
+        return tools + ["magick"]
+    return tools
 
 
 def routes_for(kind):
@@ -143,45 +161,49 @@ def routes_for(kind):
     return spec.get("routes") or [{"engine": spec["engine"], "outputs": spec["outputs"]}]
 
 
-def find_route(src_key, out_key):
-    """First route (engine) of the source's kinds that can make out_key
-    and whose tools are installed, or None."""
-    for kind in FORMATS[src_key]["kinds"]:
-        for route in routes_for(kind):
-            if "inputs" in route and src_key not in route["inputs"]:
-                continue
-            if out_key in route["outputs"] and route_available(route, src_key, out_key):
-                return route
-    return None
+def routes_between(src_key, out_key):
+    """Routes that can make out_key from src_key, best first, whether or not
+    their programs are installed."""
+    if FORMATS[src_key].get("silent") and FORMATS[out_key].get("audioOnly"):
+        return []
+    return [route for kind in FORMATS[src_key]["kinds"] for route in routes_for(kind)
+            if src_key in route.get("inputs", [src_key]) and out_key in route["outputs"]]
 
 
-def targets_for(key):
+def missing_tools(route, src_key, out_key, settings):
+    return [t for t in route_tools(route, src_key, out_key, settings) if not shutil.which(t)]
+
+
+def targets_for(key, settings):
     """Ordered output formats one input format can be converted to."""
-    fmt = FORMATS[key]
     seen = []
-    for kind in fmt["kinds"]:
+    for kind in FORMATS[key]["kinds"]:
         for out in KINDS[kind]["outputs"]:
-            if out == key or out in seen:
-                continue
-            if fmt.get("silent") and FORMATS[out].get("audioOnly"):
-                continue
-            if not find_route(key, out):
-                continue
-            seen.append(out)
+            if out != key and out not in seen and any(
+                    not missing_tools(route, key, out, settings) for route in routes_between(key, out)):
+                seen.append(out)
     return seen
 
 
-def engine_for(src_key, out_key):
-    route = find_route(src_key, out_key)
-    if not route:
-        raise PeelError(f"cannot convert {FORMATS[src_key]['label']} to {FORMATS[out_key]['label']}")
-    return route["engine"]
+def engine_for(src_key, out_key, settings):
+    """Engine of the first route whose programs are installed; the error says
+    whether the pair is impossible or which programs are missing."""
+    pair = f"{FORMATS[src_key]['label']} to {FORMATS[out_key]['label']}"
+    wanting = []
+    for route in routes_between(src_key, out_key):
+        missing = missing_tools(route, src_key, out_key, settings)
+        if not missing:
+            return route["engine"]
+        wanting.append(" and ".join(missing))
+    if not wanting:
+        raise PeelError(f"cannot convert {pair}")
+    raise PeelError(f"converting {pair} needs {', or '.join(wanting)} (not installed)")
 
 
-def common_targets(keys):
+def common_targets(keys, settings):
     """Targets valid for every input; a target is dropped only when every
     input already has that format (mixed batches skip those files instead)."""
-    lists = [targets_for(k) + [k] for k in keys]
+    lists = [targets_for(k, settings) + [k] for k in keys]
     common = [t for t in lists[0] if all(t in other for other in lists[1:])]
     return [t for t in common if not all(k == t for k in keys)]
 
@@ -225,23 +247,148 @@ def limited(argv):
     return argv
 
 
-def run(argv, timeout, stdin=None, stdout=None, on_line=None, cwd=None):
-    text = {"text": True, "errors": "replace"} if on_line else {}
-    proc = subprocess.Popen(limited(argv), stdin=stdin or subprocess.DEVNULL,
-                            stdout=stdout or (subprocess.PIPE if on_line else subprocess.DEVNULL),
-                            stderr=subprocess.PIPE, cwd=cwd, start_new_session=True, **text)
+def cannot_run(program, error):
+    if isinstance(error, FileNotFoundError):
+        return f"{program} is not installed"
+    return f"cannot run {program}: {error.strerror or error}"
+
+
+# SIGTERM, SIGINT and SIGHUP end a conversion by raising SystemExit, so the
+# normal cleanup kills the running program and removes the temp files.
+stop_signal = None
+holds = 0
+
+
+def on_stop(signum, _frame):
+    global stop_signal
+    if stop_signal is None:  # a second signal must not interrupt the cleanup
+        stop_signal = signum
+        if not holds:
+            raise SystemExit(128 + signum)
+
+
+@contextlib.contextmanager
+def held():
+    """Put a stop signal off until the block is done."""
+    global holds
+    holds += 1
     try:
+        yield
+    finally:
+        holds -= 1
+        if stop_signal is not None and not holds:
+            raise SystemExit(128 + stop_signal)
+
+
+def supervised(work):
+    """Run work() in a child process that is told to stop when this one dies.
+
+    Quickshell ends its processes with SIGKILL, which cannot be caught here;
+    the kernel then sends the child a SIGTERM, and that one can clean up."""
+    import ctypes
+    pr_set_pdeathsig = 1
+    libc = ctypes.CDLL(None)
+    stops = [s for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+             if signal.getsignal(s) != signal.SIG_IGN]  # nohup and & stay in force
+    sys.stdout.flush()
+    sys.stderr.flush()
+    parent = os.getpid()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    child = os.fork()
+
+    def forward(signum, _frame):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child, signum)
+
+    for s in stops:
+        signal.signal(s, forward if child else on_stop)
+    if not child:
+        libc.prctl(pr_set_pdeathsig, signal.SIGTERM)
+        if os.getppid() != parent:  # it died before the line above
+            raise SystemExit(128 + signal.SIGTERM)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    if not child:
+        return work()
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    return code if code >= 0 else 128 - code
+
+
+class Watch:
+    """Reads a child's stderr as it comes and kills the child's group at the timeout.
+
+    Without the reader a chatty program fills the stderr pipe and stops, while
+    its stdout is still being read here; only the end of stderr is kept."""
+
+    def __init__(self, proc, timeout):
+        self.proc, self.tail, self.expired = proc, "", False
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.timer = threading.Timer(timeout, self.expire)
+        self.timer.daemon = True
+        self.reader.start()
+        self.timer.start()
+
+    def read(self):
+        with contextlib.suppress(OSError, ValueError):  # closed under us: the child was killed
+            while chunk := self.proc.stderr.read1(65536):
+                self.tail = (self.tail + chunk.decode(errors="replace"))[-65536:]
+
+    def expire(self):
+        self.expired = True
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.proc.pid, signal.SIGKILL)
+
+    def finish(self):
+        """Wait for the child to end, cut short by expire(). A process it left behind may
+        hold stderr open for ever, so that gets a moment only."""
+        self.proc.wait()
+        self.timer.cancel()
+        self.reader.join(2)
+
+
+def run(argv, timeout, stdin=None, stdout=None, on_line=None, cwd=None):
+    command = limited(argv)
+    proc = watch = None
+    try:
+        with held():  # a stop between the fork and the assignment would lose the child
+            try:
+                proc = subprocess.Popen(command, stdin=stdin or subprocess.DEVNULL,
+                                        stdout=stdout or (subprocess.PIPE if on_line else subprocess.DEVNULL),
+                                        stderr=subprocess.PIPE, cwd=cwd, start_new_session=True)
+            except OSError as error:
+                raise PeelError(cannot_run(command[0], error))
+        watch = Watch(proc, timeout)
         if on_line:
-            for line in proc.stdout:
+            for line in io.TextIOWrapper(proc.stdout, errors="replace"):
                 on_line(line.rstrip("\n"))
-        _, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        watch.finish()
+    finally:
+        # Still running: stopped by a signal, or on_line failed.
+        # systemd-run --scope execs the program, so it leads the group itself.
+        if watch:
+            watch.timer.cancel()
+        if proc and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    if watch.expired:
         raise PeelError("timed out")
     if proc.returncode != 0:
-        err = err if isinstance(err, str) else err.decode(errors="replace")
-        raise PeelError(last_line(err) or f"{argv[0]} exited with {proc.returncode}")
+        raise PeelError(last_line(watch.tail) or f"{argv[0]} exited with {proc.returncode}")
+
+
+def remove_tree(path):
+    """rmtree that also gets through read-only folders (an archive can hold
+    them) and a killed program's last writes."""
+    for _ in range(20):
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.lexists(path):
+            return
+        for dirpath, dirs, _files in os.walk(path):
+            for folder in [dirpath] + [os.path.join(dirpath, d) for d in dirs]:
+                if not os.path.islink(folder):
+                    with contextlib.suppress(OSError):
+                        os.chmod(folder, 0o700)
+        time.sleep(0.05)
 
 
 def last_line(text):
@@ -277,10 +424,7 @@ def convert_magick(src, src_key, out_key, tmp, settings):
 
 
 def convert_rsvg(src, src_key, out_key, tmp, settings):
-    # PDF stays vector. A PNG at natural size is final unless it must shrink
-    # or lose metadata; everything else goes through ImageMagick afterwards.
-    direct = out_key == "pdf" or (out_key == "png" and not settings["image.maxSide"])
-    if direct:
+    if rsvg_direct(out_key, settings):
         with open(src, "rb") as fin, open(tmp, "wb") as fout:
             run(["rsvg-convert", "-f", out_key], TIMEOUT_SECONDS["rsvg"], stdin=fin, stdout=fout)
         return
@@ -359,7 +503,9 @@ def check_demuxer(src, is_image=False):
         proc = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
                                "-show_entries", "format=format_name", "-of", "csv=p=0", f"file:{src}"],
                               capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError as error:
+        raise PeelError(cannot_run("ffprobe", error))
+    except subprocess.TimeoutExpired:
         raise PeelError("cannot identify the media format")
     names = {n.strip() for n in proc.stdout.strip().split(",") if n.strip()}
     if proc.returncode != 0 or not names:
@@ -397,8 +543,7 @@ def convert_ffmpeg(src, src_key, out_key, tmp, report, settings):
 
 def ffmpeg_muxer(key):
     # The temp file's name is not trusted to pick the muxer.
-    return {"m4a": "ipod", "mkv": "matroska", "aiff": "aiff", "wma": "asf",
-            "wmv": "asf", "ogg": "ogg", "opus": "opus", "mp3": "mp3"}.get(key, key)
+    return {"m4a": "ipod", "mkv": "matroska", "wma": "asf", "wmv": "asf"}.get(key, key)
 
 
 def file_url(path):
@@ -587,8 +732,6 @@ def measure_archive(src, src_key, limit):
 
     try:
         if src_key in SEVENZ_INPUTS:
-            if not shutil.which("7z"):
-                raise PeelError("cannot check the unpacked size of this archive without 7z")
             lines = []
             run(["7z", "l", "-ba", "-slt", "-spd", "--", str(src)], TIMEOUT_SECONDS["archive"],
                 on_line=lines.append)
@@ -639,7 +782,7 @@ def extract_archive(src, src_key, stage):
             error = e
             for child in stage.iterdir():
                 if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child, ignore_errors=True)
+                    remove_tree(child)
                 else:
                     child.unlink(missing_ok=True)
     raise error or PeelError("no tool can read this archive")
@@ -676,15 +819,12 @@ def convert_one(src, out_key, report, settings, outdir=None):
         raise PeelError("unsupported file type")
     if src_key == out_key:
         return None
-    if FORMATS[out_key].get("inputOnly") or out_key not in targets_for(src_key):
-        raise PeelError(f"cannot convert {FORMATS[src_key]['label']} to {FORMATS[out_key]['label']}")
-
-    engine = engine_for(src_key, out_key)
+    engine = engine_for(src_key, out_key, settings)
     directory = outdir or src.parent
     if not os.access(directory, os.W_OK):
         raise PeelError(f"cannot write to {directory}")
     stem = stem_of(src)
-    tmp = directory / f".{stem[:80]}.peel-{secrets.token_hex(4)}.{out_key.replace('.', '_')}"
+    tmp = directory / f".peel-{secrets.token_hex(8)}.{out_key.replace('.', '_')}"
     work = None
     try:
         if engine in ("magick", "rsvg", "ffmpeg", "pandoc", "poppler-text"):
@@ -700,7 +840,8 @@ def convert_one(src, out_key, report, settings, outdir=None):
                 convert_ffmpeg(src, src_key, out_key, tmp, report, settings)
             return [publish_checked(tmp, directory, stem, out_key)]
 
-        work = Path(tempfile.mkdtemp(prefix=f".peel-work-{secrets.token_hex(2)}-", dir=directory))
+        with held():
+            work = Path(tempfile.mkdtemp(prefix=f".peel-work-{secrets.token_hex(2)}-", dir=directory))
         if engine == "soffice":
             produced = convert_soffice(src, src_key, out_key, work)
             return [publish_checked(produced, directory, stem, out_key)]
@@ -719,14 +860,22 @@ def convert_one(src, out_key, report, settings, outdir=None):
         raster_dir.mkdir()
         pages = rasterise(pdf, out_key, dpi, raster_dir)
         outputs = []
-        for number, page in enumerate(pages, 1):
-            name = stem if len(pages) == 1 else f"{stem}-{number}"
-            outputs.append(publish_checked(page, directory, name, out_key))
+        with held():  # every page or none
+            try:
+                for number, page in enumerate(pages, 1):
+                    name = stem if len(pages) == 1 else f"{stem}-{number}"
+                    outputs.append(publish_checked(page, directory, name, out_key))
+            except (PeelError, OSError):
+                for output in outputs:
+                    output.unlink(missing_ok=True)
+                raise
         return outputs
     finally:
-        tmp.unlink(missing_ok=True)
-        if work:
-            shutil.rmtree(work, ignore_errors=True)
+        with held():
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            if work:
+                remove_tree(work)
 
 
 def publish_checked(path, directory, stem, ext):
@@ -737,15 +886,49 @@ def publish_checked(path, directory, stem, ext):
 
 # --------------------------------------------------------------- commands
 
+def error_text(error):
+    """str(error), without the errno an OSError starts with."""
+    if isinstance(error, OSError) and error.strerror:
+        return f"{error.strerror}: {error.filename}" if error.filename else error.strerror
+    return str(error)
+
+
 def emit(enabled, **event):
     if enabled:
         print(json.dumps(event), flush=True)
 
 
+def plain_body(text):
+    """text for a notification body, which daemons read as markup.
+
+    Omarchy's daemon decodes entities more than once and then restores tags
+    such as <b> and <a href>, so escaping alone does not hold: an invisible
+    word joiner after "<" and "&" keeps them from ever forming a tag or an
+    entity. notify-send itself turns \\n and \\074 in the body into characters,
+    hence the doubled backslashes. The summary is plain text everywhere and
+    needs none of this."""
+    text = html.escape(re.sub(r"[<&](?=[A-Za-z#/])", "\\g<0>\u2060", text), quote=False)
+    return text.replace("\\", "\\\\")
+
+
 def notify(title, body):
     if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "-a", "Peel", "--", title, body],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["notify-send", "-a", "Peel", "--", title, plain_body(body)], timeout=10,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def saved_text(sources, outputs):
+    """What a finished job made: one file can become several (PDF pages)."""
+    if len(outputs) == 1:
+        return outputs[0].name
+    folders = {o.parent for o in outputs}
+    place = f"in {outputs[0].parent}" if len(folders) == 1 else f"in {len(folders)} folders"
+    if len(outputs) == len(sources):
+        return f"{len(outputs)} files {place}"
+    if len(sources) == 1:
+        return f"{sources[0].name}: {len(outputs)} files {place}"
+    return f"{len(outputs)} files from {len(sources)} originals {place}"
 
 
 def cmd_targets(args, as_json):
@@ -755,7 +938,7 @@ def cmd_targets(args, as_json):
         if not key:
             raise PeelError(f"unsupported file type: {arg}")
         keys.append(key)
-    targets = common_targets(keys)
+    targets = common_targets(keys, effective_settings(load_config()))
     if as_json:
         print(json.dumps({"convert": [{"ext": t, "label": FORMATS[t]["label"]} for t in targets]}))
     else:
@@ -769,21 +952,21 @@ def cmd_convert(out_key, args, progress, want_notify):
 
     config = load_config()
     settings = effective_settings(config)
-    outdir = None
+    outdir, warning = None, ""
     if config["output"]["location"] == "folder":
         folder = config["output"]["folder"]
         if folder and os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK):
             outdir = Path(folder)
         else:
-            message = (f"output folder {folder} is missing or not writable; "
+            warning = (f"output folder {folder} is missing or not writable; "
                        "saving next to the originals instead" if folder else
                        "no output folder is set; saving next to the originals instead")
             if progress:
-                emit(progress, event="warning", message=message)
+                emit(progress, event="warning", message=warning)
             else:
-                print(f"peel: {message}", file=sys.stderr)
+                print(f"peel: {warning}", file=sys.stderr)
 
-    outputs, failures, skipped = [], [], 0
+    converted, outputs, failures, skipped = [], [], [], 0
     total = len(args)
     for index, arg in enumerate(args):
         try:
@@ -797,14 +980,17 @@ def cmd_convert(out_key, args, progress, want_notify):
             result = convert_one(src, out_key,
                                  lambda pct: emit(progress, event="progress", index=index, pct=round(pct, 1)),
                                  settings, outdir)
-        except PeelError as error:
-            failures.append((str(src), str(error)))
-            emit(progress, event="error", index=index, file=str(src), message=str(error))
+        except BrokenPipeError:  # nobody reads our output any more
+            raise
+        except (PeelError, OSError) as error:
+            failures.append((str(src), error_text(error)))
+            emit(progress, event="error", index=index, file=str(src), message=error_text(error))
             continue
         if result is None:
             skipped += 1
             emit(progress, event="skipped", index=index, file=str(src))
         else:
+            converted.append(src)
             outputs.extend(result)
             emit(progress, event="done", index=index, file=str(src), output=str(result[0]),
                  outputs=[str(r) for r in result])
@@ -812,19 +998,20 @@ def cmd_convert(out_key, args, progress, want_notify):
                 for r in result:
                     print(r)
 
-    emit(progress, event="finished", ok=len(outputs), failed=len(failures), skipped=skipped)
+    emit(progress, event="finished", ok=len(outputs), converted=len(converted),
+         failed=len(failures), skipped=skipped)
     for src, message in failures:
         print(f"peel: {Path(src).name}: {message}", file=sys.stderr)
 
     if want_notify:
         label = FORMATS[out_key]["label"]
+        note = f"\nNote: {warning}" if warning else ""
         if failures and not outputs:
             notify(f"Could not convert to {label}", failures[0][1])
         elif failures:
-            notify(f"Converted {len(outputs)} of {total} to {label}", f"{len(failures)} failed: {failures[0][1]}")
+            notify(f"Converted {len(converted)} of {total} to {label}", f"{len(failures)} failed: {failures[0][1]}{note}")
         elif outputs:
-            body = outputs[0].name if len(outputs) == 1 else f"{len(outputs)} files in {outputs[0].parent}"
-            notify(f"Converted to {label}", body)
+            notify(f"Converted to {label}", saved_text(converted, outputs) + note)
     return 1 if failures else 0
 
 
@@ -882,26 +1069,6 @@ FIELD_BY_KEY = {f["key"]: f for f in ADVANCED_FIELDS}
 # Tool options: the schema is shared with bin/peel-tool (docs/tool-options.md).
 TOOL_FIELDS = json.loads((ROOT / "registry" / "tool-options.json").read_text())["fields"]
 TOOL_FIELD_BY_KEY = {f["key"]: f for f in TOOL_FIELDS}
-PAGE_ITEM = re.compile(r"\s*(?:\d{1,9}(?:\s*-\s*(?:\d{1,9}|end|last)(?:\s*:\s*\d{1,9})?)?|end|last|odd|even)\s*",
-                       re.IGNORECASE)
-
-
-def check_pages(text):
-    """Syntax check of a page selection (grammar: docs/tool-options.md). The one place
-    bin/peel validates the pages type; resolving against a page count is bin/peel-tool's job."""
-    if not isinstance(text, str):
-        raise PeelError("pages must be text")
-    if len(text) > 500:
-        raise PeelError("pages is longer than 500 characters")
-    if not text.strip():
-        return ""
-    items = text.split(",")
-    if len(items) > 200:
-        raise PeelError("pages has more than 200 items")
-    for item in items:
-        if not PAGE_ITEM.fullmatch(item) or any(int(n) < 1 for n in re.findall(r"\d+", item)):
-            raise PeelError(f"bad page selection '{item.strip()}' (use e.g. 1-3, 5, 8-end)")
-    return text
 
 
 def config_path():
@@ -932,9 +1099,7 @@ def check_keys(keys):
 def check_value(field, value):
     """Validate a stored (already typed) value for field; returns it or raises PeelError."""
     key, kind = field["key"], field["type"]
-    if kind == "pages":
-        check_pages(value)
-    elif kind == "boolean":
+    if kind == "boolean":
         if not isinstance(value, bool):
             raise PeelError(f"{key} must be true or false")
     elif kind == "integer":
@@ -950,8 +1115,6 @@ def check_value(field, value):
 def parse_value(field, text):
     """Turn command line text into a typed value for field, validated."""
     kind = field["type"]
-    if kind == "pages":
-        return check_value(field, text)
     if kind == "boolean":
         if text not in ("true", "false"):
             raise PeelError(f"{field['key']} must be true or false")
@@ -964,6 +1127,12 @@ def parse_value(field, text):
         if str(choice["value"]) == text:
             return choice["value"]
     raise PeelError(f"{field['key']} must be one of: {', '.join(str(c['value']) for c in field['choices'])}")
+
+
+def check_folder(folder):
+    """A relative folder would mean a different place in every directory peel runs in."""
+    if not os.path.isabs(folder):
+        raise PeelError("output.folder must be an absolute path")
 
 
 def warn_config(path, message):
@@ -1015,10 +1184,14 @@ def load_config():
         else:
             warn_config(path, "'output.location' must be beside or folder")
     if "folder" in output:
-        if isinstance(output["folder"], str):
+        try:
+            if not isinstance(output["folder"], str):
+                raise PeelError("'output.folder' must be a string")
+            if output["folder"]:
+                check_folder(output["folder"])
             config["output"]["folder"] = output["folder"]
-        else:
-            warn_config(path, "'output.folder' must be a string")
+        except PeelError as error:
+            warn_config(path, str(error))
 
     advanced = data.get("advanced", {})
     if not isinstance(advanced, dict):
@@ -1125,8 +1298,7 @@ def apply_setting(config, target, value):
             raise PeelError("output.location must be beside or folder")
         config["output"]["location"] = value
     elif target == "output.folder":
-        if not os.path.isabs(value):
-            raise PeelError("output.folder must be an absolute path")
+        check_folder(value)
         if not os.path.isdir(value):
             raise PeelError(f"output.folder: {value} is not an existing directory")
         if not os.access(value, os.W_OK | os.X_OK):
@@ -1186,18 +1358,36 @@ def parser():
     return p
 
 
-def main(argv):
-    args = parser().parse_args(argv)
+def execute(args):
+    if args.command == "targets":
+        cmd_targets(args.files, args.json)
+        return 0
+    if args.command == "config":
+        return cmd_config(args.rest, args.json)
+    return cmd_convert(args.to, args.files, args.progress, args.notify)
+
+
+def dispatch(args):
     try:
-        if args.command == "targets":
-            cmd_targets(args.files, args.json)
-            return 0
-        if args.command == "config":
-            return cmd_config(args.rest, args.json)
-        return cmd_convert(args.to, args.files, args.progress, args.notify)
-    except PeelError as error:
-        print(f"peel: {error}", file=sys.stderr)
+        code = execute(args)
+        sys.stdout.flush()  # here, where a closed reader is still handled
+        return code
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # for the flush at exit
+        return 128 + signal.SIGPIPE
+    except (PeelError, OSError) as error:
+        print(f"peel: {error_text(error)}", file=sys.stderr)
         return 1
+
+
+def main(argv):
+    if sys.stdout is None:  # started with it closed
+        sys.stdout = open(os.devnull, "w")
+    sys.stdout.reconfigure(errors="surrogateescape")  # names that are not UTF-8 come out as they are
+    args = parser().parse_args(argv)
+    if args.command == "convert":
+        return supervised(lambda: dispatch(args))
+    return dispatch(args)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,8 @@ The file is `$XDG_CONFIG_HOME/peel/config.json`, default `~/.config/peel/config.
   "keys": { "convert": "Shift_L", "tools": "Control_L", "actions": "Alt_L" },
   "quality": "balanced",
   "output": { "location": "beside", "folder": "" },
-  "advanced": { "video.crf": 20 }
+  "advanced": { "video.crf": 20 },
+  "tools": {}
 }
 ```
 
@@ -22,6 +23,7 @@ The file is `$XDG_CONFIG_HOME/peel/config.json`, default `~/.config/peel/config.
 {
   "config": { "...": "merged config as above, advanced only holding overrides" },
   "effective": { "image.quality": 85, "video.crf": 20, "...": "every field: override ?? preset" },
+  "effectiveTools": { "rotate.angle": 90, "...": "every saved tool option: override ?? default" },
   "options": {
     "keys": ["Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L", "Super_R", "off"],
     "quality": [
@@ -39,6 +41,7 @@ The file is `$XDG_CONFIG_HOME/peel/config.json`, default `~/.config/peel/config.
       { "key": "metadata.keep", "group": "General", "label": "Keep metadata", "type": "boolean",
         "presets": { "high": true, "balanced": true, "small": false } }
     ],
+    "tools": [ "the fields of registry/tool-options.json" ],
     "output": { "location": [ { "value": "beside", "label": "Next to original" }, { "value": "folder", "label": "Folder" } ] }
   },
   "path": "/home/.../peel/config.json"
@@ -56,16 +59,25 @@ Field types are `integer` (min, max, step, unit), `enum` (choices of `{value, la
 | `advanced.<field key>` | an integer in range, an enum value, `true`/`false`, or `default` to remove the override |
 | `tools.<field key>` | a value valid for that field (see [tool-options.md](tool-options.md)), or `default` to remove the override; `remember: false` fields and unknown keys are refused |
 | `output.location` | `beside` \| `folder` |
-| `output.folder` | an absolute path to an existing, writable directory |
+| `output.folder` | an absolute path to an existing, writable directory; a relative path or a literal `~` is refused |
 
 - A bad value exits 1 with a one-line message on stderr.
 - Every write is atomic: a temp file, then `os.replace`.
+
+## Bad values in the file
+
+Each bad part is ignored with a warning on stderr and falls back to its default; the rest still
+counts. A relative `output.folder` is dropped this way.
+
+If `output.location` is `folder` but the folder is unset, missing or not writable when a job runs,
+`peel` and `peel-tool` save next to the originals. They say so on stderr, or as a
+`{"event": "warning"}` line with `--progress`.
 
 ## Fields (v1)
 
 | key | group | type | high / balanced / small |
 |---|---|---|---|
-| image.quality | Images | integer 1–100 | 92 / 85 / 70 |
+| image.quality | Images | integer 1–100 (AVIF uses the value − 25, at least 1) | 92 / 85 / 70 |
 | image.maxSide | Images | enum 0 (Original), 3840, 2560, 1920, 1280 | 0 / 0 / 2560 |
 | video.crf | Video | integer 14–40 (x264 CRF; VP9 uses crf+9) | 18 / 23 / 28 |
 | video.maxHeight | Video | enum 0 (Original), 2160, 1440, 1080, 720, 480 | 0 / 0 / 1080 |

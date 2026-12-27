@@ -38,6 +38,21 @@ def hyprctl(*args):
     return proc.stdout
 
 
+def check_config():
+    """An eval empties Hyprland's list of config errors: leave it alone while it has any."""
+    if hyprctl("configerrors").strip():
+        raise Fail("Hyprland's config has errors; fix them first (an eval would clear that list)")
+
+
+def lua_eval(lua):
+    """Run lua in Hyprland. The reply to a good eval is "ok"; what goes wrong
+    in one is also added to the list of config errors."""
+    reply = hyprctl("eval", lua).strip()
+    error = hyprctl("configerrors").strip() or (reply if reply != "ok" else "")
+    if error:
+        raise Fail(f"Hyprland refused the eval: {error.splitlines()[0][:300]}")
+
+
 def load_config():
     proc = run([PEEL, "config", "--json"], timeout=10)
     if proc.returncode != 0:
@@ -57,6 +72,8 @@ def wanted(keys):
     """List of (handle id, key, event, extra opts) for the current config."""
     out = [(f"{key}|peel arm {wheel}", key, f"peel arm {wheel}", "")
            for wheel, key in keys.items() if key != "off"]
+    if not out:
+        return []  # every wheel is off: nothing needs the mouse button either
     # ignore_mods: Hyprland only fires a release bind when the modifiers match
     # those at press time, and the gesture itself holds a modifier while the
     # button goes down or up. Without it "lmb up" is lost and Peel would think
@@ -85,7 +102,7 @@ UNREGISTER_LUA = "if __peel_binds then for _, b in pairs(__peel_binds) do b:set_
 
 
 def watched(keys):
-    return sorted({k for k in keys.values() if k != "off"} | {MOUSE})
+    return sorted({key for _, key, _, _ in wanted(keys)})
 
 
 # Hyprland 0.57 lists a bind on a modifier key with that modifier's own bit in
@@ -112,23 +129,30 @@ def plain_binds(keys):
 
 def cmd_register():
     keys = load_config()
-    lua = register_lua(keys)
-    if hyprctl("configerrors").strip():
-        raise Fail("Hyprland's config has errors; fix them first (an eval would clear that list)")
+    check_config()
     before = plain_binds(keys)
-    hyprctl("eval", lua)
-    after = plain_binds(keys)
-    for key in watched(keys):
-        c0, _ = before.get(key, (0, 0))
-        c1, n1 = after.get(key, (0, 0))
-        if c1 != c0 or n1 < 1:
-            hyprctl("eval", UNREGISTER_LUA)
-            raise Fail(f"{key}: binds did not register as non-consuming ({before} -> {after}); switched off")
+    try:
+        lua_eval(register_lua(keys))
+        after = plain_binds(keys)
+        for key in watched(keys):
+            c0, _ = before.get(key, (0, 0))
+            c1, n1 = after.get(key, (0, 0))
+            if c1 != c0 or n1 < 1:
+                raise Fail(f"{key}: binds did not register as non-consuming ({before} -> {after})")
+    except Fail as problem:
+        try:
+            lua_eval(UNREGISTER_LUA)
+        except Fail as error:
+            raise Fail(f"{problem}; could not switch them off: {error}")
+        raise Fail(f"{problem}; switched off")
     print(json.dumps({"registered": True, "keys": keys}))
 
 
 def cmd_unregister():
-    hyprctl("eval", UNREGISTER_LUA)
+    # Refusing over config errors leaves nothing behind for long: the reload
+    # that fixes them drops run-time binds.
+    check_config()
+    lua_eval(UNREGISTER_LUA)
     print(json.dumps({"registered": False}))
 
 

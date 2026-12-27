@@ -12,10 +12,14 @@ import os
 import re
 import shutil
 import stat
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "bin" / "peel-tool"
@@ -171,8 +175,6 @@ class Grammar(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(PT.ToolError):
                     PT.parse_pages(bad)
-                with self.assertRaises(PL.PeelError):
-                    PL.check_pages(bad)
 
     def test_past_the_end(self):
         for text, culprit in (("14", 14), ("1-13", 13), ("13-2", 13), ("3, 40", 40)):
@@ -185,16 +187,11 @@ class Grammar(unittest.TestCase):
 
     def test_limits(self):
         PT.parse_pages(",".join(["1"] * 200))
-        PL.check_pages(",".join(["1"] * 200))
         with self.assertRaises(PT.ToolError):
             PT.parse_pages(",".join(["1"] * 201))
-        with self.assertRaises(PL.PeelError):
-            PL.check_pages(",".join(["1"] * 201))
         PT.parse_pages("1" + " " * 499)
         with self.assertRaises(PT.ToolError):
             PT.parse_pages("1" + " " * 500)
-        with self.assertRaises(PL.PeelError):
-            PL.check_pages("1" + " " * 500)
 
     def test_page_runs_are_ints_only(self):
         self.assertEqual(PT.page_runs([1, 2, 3, 5, 9, 8]), "1-3,5,9-8")
@@ -350,7 +347,7 @@ class CheckInfoTargets(Base):
         r = self.check("split-pdf")
         self.assertLessEqual(len(r["summary"]), 120)
         self.assertTrue(r["summary"].startswith("12 PDFs: pages 1, 2, 3"))
-        self.assertTrue(r["summary"].endswith("…") or len(r["summary"]) < 120)
+        self.assertEqual(r["summary"], "12 PDFs: pages " + ", ".join(map(str, range(1, 13))))   # fits: no "…"
 
     def test_check_other_tools(self):
         r = self.check("rotate", "rotate.angle=180", files=[self.png])
@@ -587,9 +584,10 @@ class OldBehaviourArgv(Base):
                          [["magick", "PNG:-", "-auto-orient", "-resize", "50%", "PNG:-"]])
         self.assertEqual(self.argv("resize-half", self.fresh(self.png, "c.png"), "resize-half.scale=75")[0][3:5],
                          ["-resize", "75%"])
-        vf = lambda d: [ff(VMAP + ["-vf", f"scale=trunc(iw/{d})*2:trunc(ih/{d})*2"] + h264("23", "160k"), "mp4")]
-        self.assertEqual(self.argv("resize-half", self.fresh(self.mp4)), vf("4"))
-        self.assertEqual(self.argv("resize-half", self.fresh(self.mp4, "d.mp4"), "resize-half.scale=25"), vf("8"))
+        side = lambda s, p: f"'max(2,trunc({s}*{p}/200)*2)'"
+        vf = lambda p: [ff(VMAP + ["-vf", f"scale={side('iw', p)}:{side('ih', p)}"] + h264("23", "160k"), "mp4")]
+        self.assertEqual(self.argv("resize-half", self.fresh(self.mp4)), vf(50))
+        self.assertEqual(self.argv("resize-half", self.fresh(self.mp4, "d.mp4"), "resize-half.scale=25"), vf(25))
 
     def test_rotate_default(self):
         self.assertEqual(self.argv("rotate", self.fresh(self.png)),
@@ -637,10 +635,8 @@ class GrammarRound2(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(PT.ToolError):
                     PT.parse_pages(bad)
-                with self.assertRaises(PL.PeelError):
-                    PL.check_pages(bad)
         for good in ("odd", "even", "1-5:2", "1-end:2", "3-1:2"):
-            PL.check_pages(good)
+            PT.parse_pages(good)
 
     def test_reference_cap(self):
         PT.resolve_pages(PT.parse_pages(",".join(["1-500"] * 20)), 500)   # exactly 10000
@@ -798,8 +794,6 @@ exec {real} "$@"
             PT.run(["true", "x" * 200000], 5)
 
     def test_sigterm_mid_split_leaves_nothing(self):
-        import signal
-        import time
         big = self.tmp / "big600.pdf"
         if not big.exists():
             sh("qpdf", "--empty", "--pages", *([str(self.pdf12)] * 50), "--", str(big))
@@ -979,6 +973,416 @@ class MergeRound3(Base):
         a, b = self.files("a", "b")
         out = Path(self.merge([a, b]).stdout.strip())     # saved mode insert, at 0
         self.assertEqual(self.widths(out), [200] * 3 + [100] * 4)
+
+
+class EmptySelection(Base):
+    """"even" on a one-page PDF matches nothing: an error everywhere, and nothing is written."""
+    ERROR = 'no page matches "even" (1 page)'
+
+    def fails(self, tool_id, files, *opts, error=None):
+        error = error or self.ERROR
+        r = self.check(tool_id, *opts, files=files)
+        self.assertEqual((r["ok"], r["outputs"], r["summary"]), (False, 0, ""))
+        self.assertIn(error, r["error"])
+        argv = ["run", "--progress", "--tool", tool_id]
+        for o in opts:
+            argv += ["--opt", o]
+        before = {d: sorted(p.name for p in d.iterdir()) for d in {f.parent for f in files}}
+        proc = self.tool(*argv, "--", *files)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(error, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        events = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertIn(error, [e for e in events if e["event"] == "error"][0]["message"])
+        self.assertEqual(events[-1], {"event": "finished", "ok": 0, "failed": 1, "skipped": 0})
+        self.assertEqual({d: sorted(p.name for p in d.iterdir()) for d in before}, before)
+        return r
+
+    def test_split_every_mode(self):
+        one = self.fresh(self.base / "one.pdf")
+        for mode in ("each", "every", "parts", "ranges", "extract", "remove"):
+            with self.subTest(mode=mode):
+                self.fails("split-pdf", [one], f"split-pdf.mode={mode}", "split-pdf.pages=even", "split-pdf.folder=true")
+
+    def test_one_file_per_range_needs_every_item(self):
+        one = self.fresh(self.base / "one.pdf")
+        self.fails("split-pdf", [one], "split-pdf.mode=ranges", "split-pdf.pages=1, EVEN")
+        self.assertTrue(self.check("split-pdf", "split-pdf.mode=extract", "split-pdf.pages=1, even", files=[one])["ok"])
+
+    def test_rotate(self):
+        self.fails("rotate", [self.fresh(self.base / "one.pdf")], "rotate.pages=even")
+
+    def test_merge_names_the_file(self):
+        a, one = self.fresh(self.pdf12, "a.pdf", True), self.fresh(self.base / "one.pdf", "one.pdf", True)
+        for files, opts in (([a, one], ["merge-pdf.pages.2=even"]), ([one, a], ["merge-pdf.pages.1=even"]),
+                            ([a, one], ["merge-pdf.mode=insert", "merge-pdf.at=3", "merge-pdf.pages.2=even"]),
+                            ([one, a], ["merge-pdf.mode=insert", "merge-pdf.pages.1=even"])):
+            with self.subTest(opts=opts):
+                self.fails("merge-pdf", files, *opts, error=f"one.pdf: {self.ERROR}")
+
+    def test_past_the_end(self):
+        three = self.work / "three.pdf"
+        sh("qpdf", "--empty", "--pages", str(self.pdf12), "1-3", "--", str(three))
+        for tool_id, opts in (("split-pdf", ["split-pdf.pages=5-9"]), ("rotate", ["rotate.pages=5-9"]),
+                              ("split-pdf", ["split-pdf.mode=remove", "split-pdf.pages=5-9"])):
+            with self.subTest(tool=tool_id):
+                self.fails(tool_id, [three], *opts, error="page 9 is past the end (3 pages)")
+        self.fails("split-pdf", [self.fresh(self.base / "one.pdf")], "split-pdf.pages=2",
+                   error="page 2 is past the end (1 page)")
+        self.fails("split-pdf", [self.fresh(self.base / "one.pdf")], "split-pdf.mode=parts",
+                   error="only 1 page to split into 2 parts")
+
+
+class ResizeVideo(Base):
+    def resized(self, src, percent):
+        proc = self.tool("run", "--tool", "resize-half", "--opt", f"resize-half.scale={percent}", "--", src)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = Path(proc.stdout.strip())
+        dims = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height",
+                               "-of", "csv=p=0", str(out)], capture_output=True, text=True).stdout
+        return out.name, tuple(map(int, dims.strip().split(",")))
+
+    def test_real_dimensions(self):
+        for w, h in ((640, 360), (66, 48), (101, 99), (7, 3), (3, 5), (2, 2)):
+            src = self.work / f"{w}x{h}.mkv"
+            sh("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+               "color=red:size=640x360:rate=5:duration=0.6", "-vf", f"scale={w}:{h}", "-c:v", "ffv1",
+               "-pix_fmt", "yuv444p", str(src))
+            for percent in (25, 50, 75):
+                with self.subTest(size=(w, h), percent=percent):
+                    name, got = self.resized(src, percent)
+                    self.assertEqual(got, tuple(max(2, side * percent // 200 * 2) for side in (w, h)))
+                    self.assertEqual(name, f"{src.stem} ({'half' if percent == 50 else f'{percent}%'}).mkv")
+
+    def test_suffix_for_images(self):
+        for percent, suffix in ((25, "25%"), (50, "half"), (75, "75%")):
+            out = Path(self.tool("run", "--tool", "resize-half", "--opt", f"resize-half.scale={percent}", "--",
+                                 self.fresh(self.png)).stdout.strip())
+            self.assertEqual(out.name, f"base ({suffix}).png")
+
+
+class Notify(Base):
+    def sent(self, *args):
+        fake = self.work / "bin"
+        fake.mkdir()
+        (fake / "notify-send").write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"open({str(self.work / 'sent')!r}, 'w').write(json.dumps(sys.argv[1:]))\n")
+        (fake / "notify-send").chmod(0o755)
+        env = self.env()
+        env["PATH"] = f"{fake}{os.pathsep}{env['PATH']}"
+        subprocess.run([str(TOOL), "run", "--notify", *map(str, args)], capture_output=True, env=env, timeout=120)
+        return json.loads((self.work / "sent").read_text())
+
+    def test_file_name_in_body_is_escaped(self):
+        src = self.fresh(self.png, r"<b>a & b\074i\076.png")
+        self.assertEqual(self.sent("--tool", "rotate", "--", src),
+                         ["-a", "Peel", "--", "Rotate done", "&lt;\u2060b&gt;a &amp; b\\\\074i\\\\076 (rotated).png"])
+
+    def test_error_text_is_escaped(self):
+        self.assertEqual(self.sent("--tool", "rotate", "--", self.work / "<i>gone&.png")[3:],
+                         ["Rotate failed", f"not a file: {self.work}/&lt;\u2060i&gt;gone&amp;.png"])
+
+
+class MissingPrograms(Base):
+    PROGRAMS = {"python3", "magick", "ffmpeg", "ffprobe", "qpdf", "gs", "file"}
+
+    def without(self, *missing):
+        """PATH with only the named programs taken away."""
+        only = Path(tempfile.mkdtemp(dir=self.work))
+        for name in self.PROGRAMS - set(missing):
+            (only / name).symlink_to(sys.executable if name == "python3" else shutil.which(name))
+        env = dict(self.env(), PATH=str(only))
+        return lambda *args: subprocess.run([str(TOOL), *map(str, args)], capture_output=True, text=True,
+                                            env=env, timeout=120)
+
+    def assertMissing(self, program, tool_id, files, *opts):
+        tool = self.without(program)
+        listed = json.loads(tool("targets", "--json", "--", *files).stdout)
+        self.assertNotIn(tool_id, [t["id"] for t in listed["tools"]])
+        self.assertEqual(listed["missing"], [program])
+        r = json.loads(tool("check", "--json", "--tool", tool_id, "--", *files).stdout)
+        self.assertFalse(r["ok"])
+        self.assertIn(f"{program} is not installed", r["error"])
+        proc = tool("run", "--tool", tool_id, "--", *files)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(f"{program} is not installed", proc.stderr)
+        self.assertNotIn("does not apply", proc.stderr + r["error"])
+        self.assertNotIn("cannot read", proc.stderr + r["error"])
+
+    def test_every_tool_names_the_program(self):
+        for program in ("ffmpeg", "ffprobe"):
+            for tool_id in ("compress", "extract-audio", "snapshot", "resize-half", "strip-metadata", "rotate"):
+                with self.subTest(program=program, tool=tool_id):
+                    self.assertMissing(program, tool_id, [self.mp4])
+            for tool_id in ("compress", "trim-silence", "strip-metadata"):
+                with self.subTest(program=program, tool=tool_id):
+                    self.assertMissing(program, tool_id, [self.mp3])
+        for tool_id in ("split-pdf", "rotate", "strip-metadata"):
+            with self.subTest(tool=tool_id):
+                self.assertMissing("qpdf", tool_id, [self.pdf12])
+        self.assertMissing("qpdf", "merge-pdf", [self.pdf12, self.base / "one.pdf"])
+        self.assertMissing("gs", "compress", [self.pdf12])
+        self.assertMissing("magick", "to-grayscale", [self.png])
+
+    def test_nothing_missing(self):
+        self.assertEqual(json.loads(self.without()("targets", "--json", "--", self.mp4).stdout)["missing"], [])
+
+    def test_info_says_why_there_is_no_page_count(self):
+        got = json.loads(self.without("qpdf")("info", "--json", "--", self.pdf12).stdout)["files"]
+        self.assertEqual(got, [{"path": str(self.pdf12), "kind": "pdf", "error": "qpdf is not installed"}])
+
+    def test_file_is_needed_only_without_a_known_extension(self):
+        tool = self.without("file")
+        self.assertTrue(json.loads(tool("check", "--json", "--tool", "rotate", "--", self.png).stdout)["ok"])
+        r = json.loads(tool("check", "--json", "--tool", "rotate", "--", self.fresh(self.png, "photo")).stdout)
+        self.assertEqual(r["error"], "photo: cannot identify the file type: file is not installed")
+
+
+class FileTypes(Base):
+    def test_tables_cover_every_format(self):
+        for kind, formats in PT.KIND_FORMATS.items():
+            for fmt in formats:
+                self.assertEqual(PT.EXT_FORMAT[fmt], fmt)
+                if kind == "image":
+                    self.assertIn(fmt, PT.IMAGE_CODER)
+                elif kind != "pdf":
+                    self.assertIn(fmt, PT.MUXER)
+                if kind == "audio":
+                    PT.audio_args(fmt)
+
+    def run_one(self, tool_id, src):
+        self.assertTrue(self.check(tool_id, files=[src])["ok"], src.name)
+        proc = self.tool("run", "--tool", tool_id, "--", src)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return Path(proc.stdout.strip())
+
+    def magic(self, path):
+        return subprocess.run(["file", "-b", "--mime-type", str(path)], capture_output=True, text=True).stdout.strip()
+
+    def test_image_aliases_keep_their_extension(self):
+        for ext, coder, mime in (("jpe", "JPEG", "image/jpeg"), ("JPEG", "JPEG", "image/jpeg"),
+                                 ("tif", "TIFF", "image/tiff"), ("heif", "HEIC", "image/heic")):
+            src = self.work / f"p.{ext}"
+            sh("magick", str(self.png), f"{coder}:{src}")
+            for tool_id, suffix in (("compress", "compressed"), ("resize-half", "half"), ("strip-metadata", "no info"),
+                                    ("rotate", "rotated"), ("to-grayscale", "gray")):
+                with self.subTest(ext=ext, tool=tool_id):
+                    out = self.run_one(tool_id, src)
+                    self.assertEqual(out.name, f"p ({suffix}).{ext.lower()}")
+                    self.assertEqual(self.magic(out), mime)
+
+    def test_audio_aliases_keep_their_extension(self):
+        for ext, args, mime in (("oga", ["-c:a", "libvorbis", "-f", "ogg"], "audio/ogg"),
+                                ("aif", ["-c:a", "pcm_s16be", "-f", "aiff"], "audio/x-aiff")):
+            src = self.work / f"t.{ext}"
+            sh("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(self.wav), *args, str(src))
+            for tool_id, suffix in (("trim-silence", "trimmed"), ("strip-metadata", "no info")):
+                with self.subTest(ext=ext, tool=tool_id):
+                    out = self.run_one(tool_id, src)
+                    self.assertEqual((out.name, self.magic(out)), (f"t ({suffix}).{ext}", mime))
+        self.assertEqual(self.run_one("compress", self.work / "t.oga").name, "t (compressed).oga")
+        self.assertIn("lossless", self.check("compress", files=[self.work / "t.aif"])["error"])
+
+    def test_m4v_stays_m4v(self):
+        self.assertEqual(self.run_one("compress", self.fresh(self.mp4, "c.m4v")).name, "c (compressed).m4v")
+
+    def test_content_decides_without_a_known_extension(self):
+        for src, name, tool_id, want in ((self.png, "photo", "rotate", "photo (rotated).png"),
+                                         (self.png, "photo.dat", "rotate", "photo (rotated).png"),
+                                         (self.mp4, "clip", "compress", "clip (compressed).mp4"),
+                                         (self.mp4, "clip.part", "extract-audio", "clip.m4a"),
+                                         (self.wav, "tone", "trim-silence", "tone (trimmed).wav"),
+                                         (self.pdf12, "doc", "rotate", "doc (rotated).pdf")):
+            with self.subTest(name=name, tool=tool_id):
+                self.assertEqual(self.run_one(tool_id, self.fresh(src, name)).name, want)
+        doc = self.fresh(self.pdf12, "scan")
+        self.assertEqual(json.loads(self.tool("info", "--json", "--", doc).stdout)["files"],
+                         [{"path": str(doc), "kind": "pdf", "pages": 12}])
+        self.assertEqual(self.split(src=self.fresh(self.pdf12, "x"))[0], "x (page 1).pdf")
+
+    def test_symlink_without_extension(self):
+        link = self.work / "link"
+        link.symlink_to(self.png)
+        self.assertEqual(self.run_one("rotate", link).name, "link (rotated).png")
+
+    def test_a_known_extension_is_never_second_guessed(self):
+        for name in ("a.docx", "a.txt", "a.tar.gz"):
+            self.assertFalse(self.check("rotate", files=[self.fresh(self.png, name)])["ok"], name)
+
+    def test_hostile_content_without_extension_is_refused(self):
+        secret = self.fresh(self.mp4, "secret.mp4", True)
+        for name, text in (("list", f"ffconcat version 1.0\nfile {secret.name}\n"),
+                           ("play", f"#EXTM3U\n#EXTINF:2,\n{secret.name}\n#EXT-X-ENDLIST\n"),
+                           ("draw", f'<svg xmlns="http://www.w3.org/2000/svg"><image href="{secret}"/></svg>')):
+            src = self.work / name
+            src.write_text(text)
+            for tool_id in ("compress", "strip-metadata"):
+                with self.subTest(name=name, tool=tool_id):
+                    self.assertFalse(self.check(tool_id, files=[src])["ok"])
+                    self.assertEqual(self.tool("run", "--tool", tool_id, "--", src).returncode, 1)
+        # Even when the type is guessed as video, the real container is still checked.
+        src = self.work / "list"
+        with mock.patch.object(PT, "identify", lambda path: ("mp4", "mp4")):
+            opts = PT.resolve_options("compress", [], None)
+            with self.assertRaisesRegex(PT.ToolError, "unsafe media container"):
+                PT.run_simple("compress", src, lambda pct: None, None, opts)
+
+
+class Summaries(Base):
+    def test_cut_only_between_items_and_only_when_needed(self):
+        for count in range(1, 200):
+            full = PT.split_summary([[n] for n in range(1, 2)]) if count == 1 else \
+                f"{count} PDFs: pages " + ", ".join(map(str, range(1, count + 1)))
+            got = PT.split_summary([[n] for n in range(1, count + 1)])
+            self.assertLessEqual(len(got), 120)
+            if len(full) <= 120:
+                self.assertEqual(got, full)
+            else:
+                self.assertTrue(got.endswith(", …"), got)
+                self.assertTrue(full.startswith(got[:-1]), got)
+        got = PT.split_summary([list(range(1, 400, 2))])
+        self.assertTrue(got.startswith("1 PDF: pages 1+3+5") and got.endswith("+…") and len(got) <= 120, got)
+
+    def test_rotate_pages(self):
+        r = self.check("rotate", "rotate.pages=" + ",".join(["1", "10-12"] * 30))
+        self.assertTrue(r["summary"].startswith("Rotate 90°, pages 1, 10-12, 1, "))
+        self.assertTrue(r["summary"].endswith(", …"), r["summary"])
+        self.assertLessEqual(len(r["summary"]), 120)
+
+    def test_merge_with_a_long_name(self):
+        a, b = self.fresh(self.pdf12, "n" * 150 + ".pdf"), self.fresh(self.pdf12, "b.pdf")
+        r = self.check("merge-pdf", "merge-pdf.mode=insert", files=[a, b])
+        self.assertEqual(len(r["summary"]), 120)
+        self.assertTrue(r["summary"].endswith("n…"), r["summary"])
+
+
+class MergeWhole(Base):
+    def test_cap_is_for_explicit_lists_only(self):
+        files = [Path("/x/a.pdf"), Path("/x/b.pdf")]
+        opts = {"merge-pdf.mode": "append", "merge-pdf.at": 0, "merge-pdf.pages": {}}
+        with mock.patch.object(PT, "pdf_pages", lambda src: 9000):
+            for mode in ("append", "insert"):
+                opts["merge-pdf.mode"] = mode
+                pieces, summary = PT.plan_merge(files, opts)
+                self.assertEqual(sum(len(pages) for _, pages in pieces), 18000)
+            opts["merge-pdf.pages"] = {1: "1-9000"}   # one explicit list, under the cap by itself
+            PT.plan_merge(files, opts)
+            opts["merge-pdf.pages"] = {1: "1-9000", 2: "1-9000"}
+            with self.assertRaisesRegex(PT.ToolError, "10000"):
+                PT.plan_merge(files, opts)
+
+    def test_done_event_lists_outputs(self):
+        a, b = self.fresh(self.pdf12, "a.pdf", True), self.fresh(self.pdf12, "b.pdf", True)
+        events = [json.loads(l) for l in self.tool("run", "--progress", "--tool", "merge-pdf", "--", a, b)
+                  .stdout.splitlines()]
+        done = [e for e in events if e["event"] == "done"][0]
+        self.assertEqual(done["output"], str(self.work / "a (merged).pdf"))
+        self.assertEqual(done["outputs"], [done["output"]])
+
+
+class OutputFolder(Base):
+    def test_relative_folder_falls_back_with_a_warning(self):
+        (self.cfg / "peel").mkdir(parents=True)
+        (self.work / "out").mkdir()
+        (self.cfg / "peel" / "config.json").write_text(
+            json.dumps({"output": {"location": "folder", "folder": "out"}}))
+        src = self.fresh(self.png)
+        proc = subprocess.run([str(TOOL), "run", "--progress", "--tool", "rotate", "--", str(src)], cwd=self.work,
+                              capture_output=True, text=True, env=self.env(), timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        events = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertEqual(events[0]["event"], "warning")
+        self.assertIn("saving next to the originals", events[0]["message"])
+        self.assertIn("output.folder must be an absolute path", proc.stderr)
+        self.assertEqual(sorted(p.name for p in src.parent.iterdir()), ["base (rotated).png", "base.png"])
+        self.assertEqual(list((self.work / "out").iterdir()), [])
+
+    def test_relative_folder_is_refused_here_too(self):
+        config = {"config": {"output": {"location": "folder", "folder": "."}}}
+        with mock.patch("sys.stderr"):
+            self.assertIsNone(PT.output_dir(False, config)[0])
+
+
+class Stopping(Base):
+    """A stopped run kills its program and leaves neither temp files nor a partial result."""
+
+    def slow(self, src, how):
+        """Start a compress whose fake ffmpeg writes its output, starts a helper and hangs;
+        stop it with how(process); returns the pids of the fake and its helper."""
+        fake = Path(tempfile.mkdtemp(dir=self.work))
+        (fake / "ffmpeg").write_text(f"""#!/bin/sh
+for out; do :; done
+echo partial > "${{out#file:}}"
+sleep 300 &
+echo "$$ $!" > {fake}/pids.tmp
+mv {fake}/pids.tmp {fake}/pids
+wait
+""")
+        (fake / "ffmpeg").chmod(0o755)
+        env = self.env()
+        env["PATH"] = f"{fake}{os.pathsep}{env['PATH']}"
+
+        def default_signals():   # the tool honours nohup and "&", and so may this test run have been started
+            for sig in (signal.SIGHUP, signal.SIGINT):
+                signal.signal(sig, signal.SIG_DFL)
+        proc = subprocess.Popen([str(TOOL), "run", "--tool", "compress", "--", str(src)], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, env=env, preexec_fn=default_signals)
+        self.wait_for(lambda: (fake / "pids").exists())
+        how(proc)
+        proc.wait(timeout=30)
+        return proc.returncode, [int(p) for p in (fake / "pids").read_text().split()]
+
+    def wait_for(self, condition):
+        deadline = time.time() + 30
+        while not condition():
+            self.assertLess(time.time(), deadline, "timed out")
+            time.sleep(0.02)
+
+    def gone(self, pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        except OSError:
+            return True
+
+    def test_signals(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL):
+            with self.subTest(sig=sig.name):
+                src = self.fresh(self.mp4)
+                code, pids = self.slow(src, lambda proc: proc.send_signal(sig))
+                self.assertEqual(code, -9 if sig == signal.SIGKILL else 128 + sig)
+                self.wait_for(lambda: all(map(self.gone, pids)))
+                self.wait_for(lambda: [p.name for p in src.parent.iterdir()] == [src.name])
+
+    def test_second_signal_does_not_cut_the_cleanup_short(self):
+        src = self.fresh(self.mp4)
+
+        def twice(proc):
+            for _ in range(20):
+                proc.send_signal(signal.SIGTERM)
+                time.sleep(0.002)
+        code, pids = self.slow(src, twice)
+        self.assertIn(code, (128 + signal.SIGTERM, -signal.SIGTERM))   # the latter: hit while Python was exiting
+        self.assertTrue(all(map(self.gone, pids)))
+        self.assertEqual([p.name for p in src.parent.iterdir()], [src.name])
+
+    def test_signal_is_held_while_a_child_starts(self):
+        with mock.patch.object(PT, "_held_signal", None):
+            with self.assertRaises(SystemExit) as caught, mock.patch.object(PT.signal, "signal"):
+                with PT.uninterrupted():
+                    PT.on_stop_signal(signal.SIGTERM, None)   # returns: the block goes on
+                    reached = True
+            self.assertTrue(reached)
+            self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+
+    def test_program_that_cannot_start(self):
+        with mock.patch.object(PT, "limited", lambda argv: argv):
+            with self.assertRaisesRegex(PT.ToolError, "cannot start /nonexistent/x"):
+                PT.run(["/nonexistent/x"], 5)
+
+    def test_undecodable_program_output(self):
+        with self.assertRaises(PT.ToolError):
+            PT.run(["sh", "-c", r"printf '\377 bad\n' >&2; exit 1"], 5, on_line=lambda line: None)
 
 
 if __name__ == "__main__":

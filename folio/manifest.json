@@ -1,0 +1,354 @@
+{
+  "folio": 1,
+  "requires": ["python3"],
+  "actions": [
+    {
+      "id": "convert-image",
+      "label": "Convert To",
+      "types": [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/avif",
+        "image/heic",
+        "image/heif",
+        "image/tiff",
+        "image/bmp",
+        "image/gif",
+        "image/jxl"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "jpg", "name": "JPG" },
+        { "id": "png", "name": "PNG" },
+        { "id": "webp", "name": "WebP" },
+        { "id": "avif", "name": "AVIF" },
+        { "id": "heic", "name": "HEIC" },
+        { "id": "tiff", "name": "TIFF" },
+        { "id": "bmp", "name": "BMP" },
+        { "id": "gif", "name": "GIF" },
+        { "id": "pdf", "name": "PDF" }
+      ]
+    },
+    {
+      "id": "convert-gif-video",
+      "label": "Convert To Video",
+      "types": [
+        "image/gif"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "mp4", "name": "MP4" },
+        { "id": "mov", "name": "MOV" },
+        { "id": "mkv", "name": "MKV" },
+        { "id": "webm", "name": "WebM" },
+        { "id": "avi", "name": "AVI" },
+        { "id": "wmv", "name": "WMV" }
+      ]
+    },
+    {
+      "id": "convert-svg",
+      "label": "Convert To",
+      "types": [
+        "image/svg+xml"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "png", "name": "PNG" },
+        { "id": "jpg", "name": "JPG" },
+        { "id": "webp", "name": "WebP" },
+        { "id": "pdf", "name": "PDF" }
+      ]
+    },
+    {
+      "id": "convert-audio",
+      "label": "Convert To",
+      "types": [
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/x-wav",
+        "audio/vnd.wave",
+        "audio/flac",
+        "audio/ogg",
+        "audio/x-opus+ogg",
+        "audio/x-aiff",
+        "audio/aiff",
+        "audio/x-ms-wma",
+        "audio/aac"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "mp3", "name": "MP3" },
+        { "id": "m4a", "name": "M4A" },
+        { "id": "wav", "name": "WAV" },
+        { "id": "flac", "name": "FLAC" },
+        { "id": "ogg", "name": "OGG" },
+        { "id": "opus", "name": "Opus" },
+        { "id": "aiff", "name": "AIFF" },
+        { "id": "wma", "name": "WMA" }
+      ]
+    },
+    {
+      "id": "convert-video",
+      "label": "Convert To",
+      "types": [
+        "video/mp4",
+        "video/quicktime",
+        "video/matroska",
+        "video/x-matroska",
+        "video/webm",
+        "video/vnd.avi",
+        "video/x-msvideo",
+        "video/x-ms-wmv"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "mp4", "name": "MP4" },
+        { "id": "mov", "name": "MOV" },
+        { "id": "mkv", "name": "MKV" },
+        { "id": "webm", "name": "WebM" },
+        { "id": "avi", "name": "AVI" },
+        { "id": "wmv", "name": "WMV" },
+        { "id": "gif", "name": "GIF" },
+        { "id": "mp3", "name": "MP3" }
+      ]
+    },
+    {
+      "id": "convert-document",
+      "label": "Convert To",
+      "types": [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.oasis.opendocument.text",
+        "application/rtf",
+        "text/rtf",
+        "text/html"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "pdf", "name": "PDF" },
+        { "id": "docx", "name": "DOCX" },
+        { "id": "odt", "name": "ODT" },
+        { "id": "txt", "name": "TXT" },
+        { "id": "html", "name": "HTML" },
+        { "id": "md", "name": "Markdown" },
+        { "id": "epub", "name": "EPUB" }
+      ]
+    },
+    {
+      "id": "convert-doc",
+      "label": "Convert To",
+      "types": [
+        "application/msword"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "pdf", "name": "PDF" },
+        { "id": "docx", "name": "DOCX" },
+        { "id": "odt", "name": "ODT" },
+        { "id": "txt", "name": "TXT" },
+        { "id": "html", "name": "HTML" }
+      ]
+    },
+    {
+      "id": "convert-markup",
+      "label": "Convert To",
+      "types": [
+        "text/markdown",
+        "application/epub+zip"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "docx", "name": "DOCX" },
+        { "id": "odt", "name": "ODT" },
+        { "id": "txt", "name": "TXT" },
+        { "id": "html", "name": "HTML" },
+        { "id": "md", "name": "Markdown" },
+        { "id": "epub", "name": "EPUB" }
+      ]
+    },
+    {
+      "id": "convert-spreadsheet",
+      "label": "Convert To",
+      "types": [
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "text/csv",
+        "text/tab-separated-values"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "xlsx", "name": "XLSX" },
+        { "id": "ods", "name": "ODS" },
+        { "id": "csv", "name": "CSV" },
+        { "id": "tsv", "name": "TSV" },
+        { "id": "pdf", "name": "PDF" }
+      ]
+    },
+    {
+      "id": "convert-slides",
+      "label": "Convert To",
+      "types": [
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.oasis.opendocument.presentation"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "pdf", "name": "PDF" },
+        { "id": "pptx", "name": "PPTX" },
+        { "id": "odp", "name": "ODP" },
+        { "id": "png", "name": "PNG" },
+        { "id": "jpg", "name": "JPG" }
+      ]
+    },
+    {
+      "id": "convert-pdf",
+      "label": "Convert To",
+      "types": [
+        "application/pdf"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "png", "name": "PNG" },
+        { "id": "jpg", "name": "JPG" },
+        { "id": "txt", "name": "TXT" },
+        { "id": "docx", "name": "DOCX" }
+      ]
+    },
+    {
+      "id": "convert-archive",
+      "label": "Convert To",
+      "types": [
+        "application/x-tar",
+        "application/x-compressed-tar",
+        "application/x-xz-compressed-tar",
+        "application/x-bzip-compressed-tar",
+        "application/x-bzip2-compressed-tar",
+        "application/x-7z-compressed",
+        "application/vnd.rar",
+        "application/x-rar"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "convert"],
+      "busy": "Converting to %1…",
+      "targets": [
+        { "id": "zip", "name": "ZIP" },
+        { "id": "tar", "name": "TAR" },
+        { "id": "tar.gz", "name": "TAR.GZ" },
+        { "id": "7z", "name": "7Z" }
+      ]
+    },
+    {
+      "id": "tools-image",
+      "label": "Peel Tools",
+      "types": [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/avif",
+        "image/heic",
+        "image/heif",
+        "image/tiff",
+        "image/bmp",
+        "image/gif"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "tool"],
+      "busy": "Running %1…",
+      "targets": [
+        { "id": "compress", "name": "Compress" },
+        { "id": "resize-half", "name": "Resize" },
+        { "id": "strip-metadata", "name": "Remove Info" },
+        { "id": "rotate", "name": "Rotate" },
+        { "id": "to-grayscale", "name": "Grayscale" }
+      ]
+    },
+    {
+      "id": "tools-video",
+      "label": "Peel Tools",
+      "types": [
+        "video/mp4",
+        "video/quicktime",
+        "video/matroska",
+        "video/x-matroska",
+        "video/webm",
+        "video/vnd.avi",
+        "video/x-msvideo",
+        "video/x-ms-wmv"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "tool"],
+      "busy": "Running %1…",
+      "targets": [
+        { "id": "compress", "name": "Compress" },
+        { "id": "extract-audio", "name": "Extract Audio" },
+        { "id": "snapshot", "name": "Snapshot" },
+        { "id": "resize-half", "name": "Resize" },
+        { "id": "strip-metadata", "name": "Remove Info" },
+        { "id": "rotate", "name": "Rotate" }
+      ]
+    },
+    {
+      "id": "tools-audio",
+      "label": "Peel Tools",
+      "types": [
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/x-wav",
+        "audio/vnd.wave",
+        "audio/flac",
+        "audio/ogg",
+        "audio/x-opus+ogg",
+        "audio/x-aiff",
+        "audio/aiff",
+        "audio/x-ms-wma"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "tool"],
+      "busy": "Running %1…",
+      "targets": [
+        { "id": "compress", "name": "Compress" },
+        { "id": "trim-silence", "name": "Trim Silence" },
+        { "id": "strip-metadata", "name": "Remove Info" }
+      ]
+    },
+    {
+      "id": "tools-pdf",
+      "label": "Peel Tools",
+      "types": [
+        "application/pdf"
+      ],
+      "files": true,
+      "command": ["./peel-menu", "tool"],
+      "busy": "Running %1…",
+      "targets": [
+        { "id": "compress", "name": "Compress" },
+        { "id": "rotate", "name": "Rotate" },
+        { "id": "strip-metadata", "name": "Remove Info" }
+      ]
+    }
+  ]
+}

@@ -6,6 +6,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Labels.js" as Labels
 import "Shared.js" as Shared
 
 // Peel bar widget: a convert icon (with live progress while a job runs) and a
@@ -19,6 +20,8 @@ Panel {
   ipcTarget: "io.github.abdulrahmanhr.peel"
 
   readonly property string pluginId: "io.github.abdulrahmanhr.peel"
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   // Injected by the shell for plugin entry points; falls back to the bar's or Shared.js.
   property var shell: null
@@ -41,14 +44,11 @@ Panel {
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
-  readonly property color dim: Qt.darker(foreground, 1.55)
+  // Faded text, not Color.muted: that is under 2.5:1 on most themes.
+  readonly property color dim: Util.alpha(foreground, 0.7)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  readonly property var wheels: [
-    { id: "convert", title: "CONVERT" },
-    { id: "tools", title: "TOOLS" },
-    { id: "actions", title: "ACTIONS" }
-  ]
+  readonly property var wheels: [{ id: "convert" }, { id: "tools" }, { id: "actions" }]
   readonly property var keyOptions: peel && peel.keyOptions ? peel.keyOptions : []
   readonly property var keys: peel && peel.config && peel.config.keys ? peel.config.keys : ({})
   readonly property var recent: peel && peel.history ? peel.history.slice(0, 5) : []
@@ -59,11 +59,11 @@ Panel {
 
   function keyLabel(key) {
     var k = String(key)
-    if (k === "off") return "Off"
+    if (k === "off") return strings.t("key.off")
     var m = /^(Shift|Control|Alt|Super)_([LR])$/.exec(k)
     if (!m) return k
     var name = m[1] === "Control" ? "Ctrl" : m[1]
-    return (m[2] === "L" ? "L " : "R ") + name
+    return strings.t(m[2] === "L" ? "key.left" : "key.right").arg(name)
   }
 
   function usedElsewhere(wheel, key) {
@@ -75,7 +75,8 @@ Panel {
     return false
   }
 
-  function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s") }
+  // A plural string: %1 is the count, %2 the label if there is one.
+  function counted(key, n, label) { return Labels.fill(strings.tn(key, n), [Commons.I18n.formatNumber(n), label || ""]) }
 
   function dirname(path) {
     var p = String(path)
@@ -88,30 +89,47 @@ Panel {
     return p.substring(p.lastIndexOf("/") + 1)
   }
 
+  function jobLabel(job) {
+    return job.wheel === "tools" ? strings.t("tool." + job.target, String(job.label)) : String(job.label)
+  }
+
   function jobText(job) {
-    return plural(job.files ? job.files.length : 0, "file") + " → " + job.label
+    return counted("job.summary", job.files ? job.files.length : 0, jobLabel(job))
   }
 
   readonly property string iconGlyph: "󰓡"
-  readonly property string barText: busy ? iconGlyph + " " + activePct + "%" : iconGlyph
-  readonly property color barIconColor: peel ? barForeground : Qt.darker(barForeground, 1.55)
+  readonly property string percentText: strings.t("number.percent").arg(Commons.I18n.formatNumber(activePct))
+  // What is running or waiting now; "" when nothing is.
+  readonly property string busyText: {
+    if (!busy) return ""
+    if (!activeJob) return counted("job.queued", pendingCount)
+    return counted(activeJob.wheel === "tools" ? "job.runningTool" : "job.converting", activeJob.files.length,
+      jobLabel(activeJob))
+  }
   readonly property string barTooltip: {
-    if (!peel) return "Peel service is not running"
+    if (!peel) return strings.t("panel.noService")
     if (!busy) return "Peel"
-    var line = activeJob
-      ? "Converting " + plural(activeJob.files.length, "file") + " to " + activeJob.label + " — " + activePct + "%"
-      : plural(pendingCount, "job") + " queued"
-    return "Peel\n" + line
+    return "Peel\n" + (activeJob ? Labels.fill(strings.t("job.withPercent"), [Commons.I18n.formatNumber(activePct), busyText]) : busyText)
   }
 
-  readonly property string idleHint: "Drag a file, hold the button, tap " + keyLabel(keys.convert || "Shift_L")
-  readonly property string heroMeta: {
-    if (!peel) return "Peel service is not running"
-    if (peel.bindsError !== "") return peel.bindsError
-    if (busy) return activeJob ? "Converting " + jobText(activeJob) : plural(pendingCount, "job") + " queued"
-    return idleHint
+  // Names a wheel that does have a drag key, Convert before the others.
+  readonly property string idleHint: {
+    for (var i = 0; i < wheels.length; i++) {
+      var id = wheels[i].id
+      var key = keys[id] === undefined ? (id === "convert" ? "Shift_L" : "off") : String(keys[id])
+      if (key !== "off") return strings.t("panel.idle." + id).arg(keyLabel(key))
+    }
+    return strings.t("panel.idle.off")
   }
-  readonly property bool heroIsError: peel && peel.bindsError !== ""
+  // The service outlives a plugin update, so an older one may lack a property.
+  readonly property string bindsError: peel && peel.bindsError ? String(peel.bindsError) : ""
+  readonly property string configError: peel && peel.configError ? String(peel.configError) : ""
+  readonly property string heroMeta: {
+    if (!peel) return strings.t("panel.noService")
+    if (bindsError !== "") return strings.t("panel.bindsFailed")
+    if (configError !== "") return strings.t("panel.notSaved")
+    return busy ? busyText : idleHint
+  }
 
   // ---------- Settings (from `peel config --json`, guarded: all may be {}) ----------
   readonly property var cfg: peel && peel.config ? peel.config : ({})
@@ -131,7 +149,8 @@ Panel {
   readonly property var toolEffective: peel && peel.effectiveTools ? peel.effectiveTools : ({})
   readonly property string qualityDescription: {
     for (var i = 0; i < qualityOptions.length; i++)
-      if (qualityOptions[i].id === quality) return qualityOptions[i].description || ""
+      if (qualityOptions[i].id === quality)
+        return strings.t("quality." + quality + ".description", qualityOptions[i].description || "")
     return ""
   }
 
@@ -141,7 +160,8 @@ Panel {
 
   readonly property var toolLabels: ({
     "split-pdf": "Split pages", "rotate": "Rotate", "resize-half": "Resize",
-    "compress": "Compress", "snapshot": "Snapshot", "trim-silence": "Trim silence"
+    "compress": "Compress", "snapshot": "Snapshot", "trim-silence": "Trim silence",
+    "merge-pdf": "Merge PDFs"
   })
 
   function toolValueByKey(key) {
@@ -172,34 +192,32 @@ Panel {
     return out
   }
 
-  // [{ name, fields: [...] }]: "General" for ask, then one group per tool.
-  readonly property var toolGroups: {
-    var groups = [], byName = {}
-    for (var i = 0; i < toolFields.length; i++) {
-      var f = toolFields[i]
-      var g = f.tool ? (toolLabels[f.tool] || f.tool) : "General"
-      if (!(g in byName)) {
-        byName[g] = { name: g, fields: [] }
-        if (g === "General") groups.unshift(byName[g]); else groups.push(byName[g])
+  // Fields by group in option order, [{ name, fields: [...] }]. idOf gives a
+  // field's group id and nameOf the title to show for it.
+  function groupFields(fields, idOf, nameOf) {
+    var groups = [], byId = {}
+    for (var i = 0; i < fields.length; i++) {
+      var id = idOf(fields[i])
+      if (!Object.prototype.hasOwnProperty.call(byId, id)) {
+        byId[id] = { id: id, name: nameOf(id), fields: [] }
+        groups.push(byId[id])
       }
-      byName[g].fields.push(f)
+      byId[id].fields.push(fields[i])
     }
     return groups
+  }
+
+  // "General" for ask, then one group per tool.
+  readonly property var toolGroups: {
+    var groups = groupFields(toolFields, f => f.tool || "", id => id === "" ? strings.t("group.general")
+      : strings.t("tool." + id, toolLabels[id] || id))
+    return groups.filter(g => g.id === "").concat(groups.filter(g => g.id !== ""))
   }
 
   function isTool(field) { return field.ns === "tools" }
 
-  // Fields grouped in option order: [{ name, fields: [...] }]
-  readonly property var advancedGroups: {
-    var groups = [], byName = {}
-    for (var i = 0; i < advancedFields.length; i++) {
-      var f = advancedFields[i]
-      var g = f.group || "General"
-      if (!(g in byName)) { byName[g] = { name: g, fields: [] }; groups.push(byName[g]) }
-      byName[g].fields.push(f)
-    }
-    return groups
-  }
+  readonly property var advancedGroups: groupFields(advancedFields, f => f.group || "General",
+    id => strings.t("group." + id.toLowerCase(), id))
 
   function isOverridden(field) {
     return Object.prototype.hasOwnProperty.call(isTool(field) ? toolOverrides : overrides, field.key)
@@ -217,17 +235,18 @@ Panel {
     return 0
   }
 
-  function isChips(field) { return field.type === "enum" && (field.choices || []).length <= 4 }
-  function isCycle(field) { return field.type === "enum" && (field.choices || []).length > 4 }
+  function isChips(field) { return Labels.usesChips(field) }
+  function isCycle(field) { return field.type === "enum" && !Labels.usesChips(field) }
 
   function displayValue(field) {
     var v = effectiveValue(field)
     if (v === undefined) return ""
     if (field.type === "enum") {
       var c = field.choices || []
-      return c.length ? String(c[choiceIndex(field, v)].label) : String(v)
+      return c.length ? Labels.choiceLabel(strings, field, c[choiceIndex(field, v)]) : String(v)
     }
-    return String(v) + (field.unit ? " " + field.unit : "")
+    var number = Commons.I18n.formatNumber(v)
+    return field.unit ? Labels.fill(strings.t("number.withUnit"), [number, field.unit]) : number
   }
 
   function setField(field, value) {
@@ -262,31 +281,25 @@ Panel {
     return null
   }
 
-  // Reset all: setConfig queues calls, but a timer re-issues the
-  // first override that is still present until none are left.
+  // Reset all: every override goes into the service's queue, and the row reads
+  // "Resetting…" until they are gone or one was turned down.
   property string resetting: ""   // "", "advanced" or "tools"
-  Timer {
-    id: resetTimer
-    interval: 150
-    repeat: true
-    running: root.resetting !== ""
-    onTriggered: {
-      var keys = root.resetting === "tools" ? root.toolOverriddenKeys : root.overriddenKeys
-      if (!root.peel || root.peel.bindsError !== "" || keys.length === 0) {
-        root.resetting = ""
-        return
-      }
-      root.peel.setConfig((root.resetting === "tools" ? "tools." : "advanced.") + keys[0], "default")
-    }
+  onConfigErrorChanged: settleReset()
+  onOverriddenKeysChanged: settleReset()
+  onToolOverriddenKeysChanged: settleReset()
+
+  function settleReset() {
+    if (configError !== "" || (resetting === "tools" ? toolOverriddenKeys : overriddenKeys).length === 0) resetting = ""
   }
 
-  function resetAll() {
-    if (peel && overriddenKeys.length > 0) resetting = "advanced"
+  function resetKeys(what, keys) {
+    if (!peel || !keys.length) return
+    for (var i = 0; i < keys.length; i++) peel.setConfig(what + "." + keys[i], "default")
+    resetting = what
   }
 
-  function resetAllTools() {
-    if (peel && toolOverriddenKeys.length > 0) resetting = "tools"
-  }
+  function resetAll() { resetKeys("advanced", overriddenKeys) }
+  function resetAllTools() { resetKeys("tools", toolOverriddenKeys) }
 
   function chooseFolder() {
     if (!folderProc.running) folderProc.running = true
@@ -294,11 +307,11 @@ Panel {
 
   Process {
     id: folderProc
-    command: ["omarchy-file-select", "--directory", "--title", "Peel output folder"]
+    command: ["omarchy-file-select", "--directory", "--title", strings.t("panel.folder.title")]
     stdout: StdioCollector {
       onStreamFinished: {
         var line = String(text).split("\n")[0].trim()
-        if (line.indexOf("file://") === 0) line = decodeURIComponent(line.substring(7))
+        if (line.indexOf("file://") === 0) line = Labels.decodePath(line.substring(7))
         if (line.charAt(0) === "/" && root.peel) root.peel.setConfig("output.folder", line)
       }
     }
@@ -473,9 +486,10 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.iconGlyph
-    labelText: root.busy && !vertical ? root.activePct + "%" : ""
+    labelText: root.busy && !vertical ? root.percentText : ""
     slotSize: Style.bar.iconSlot * (root.busy && !vertical ? 2 : 1)
-    foreground: root.barIconColor
+    foreground: root.barForeground
+    dimmed: !root.peel
     tooltipText: root.barTooltip
     onPressed: function(buttonCode) { root.toggle() }
   }
@@ -546,26 +560,21 @@ Panel {
           width: parent.width
           height: Style.space(6)
           radius: height / 2
-          color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.15)
+          color: Util.alpha(root.foreground, 0.15)
 
           Rectangle {
+            anchors.left: parent.left
             width: parent.width * Math.max(0, Math.min(100, root.activePct)) / 100
             height: parent.height
             radius: parent.radius
             color: root.foreground
-            Behavior on width { NumberAnimation { duration: 150 } }
+            Behavior on width { NumberAnimation { duration: Style.duration(150); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
           }
         }
 
-        Text {
-          visible: root.heroIsError
-          textFormat: Text.PlainText
-          width: parent.width
-          text: root.heroIsError ? "Key binds failed: " + root.peel.bindsError : ""
-          color: root.urgent
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.WordWrap
+        ErrorText {
+          visible: root.bindsError !== ""
+          text: strings.t("panel.bindsFailed.detail").arg(root.bindsError)
         }
 
         // ---------- Keys ----------
@@ -585,7 +594,9 @@ Panel {
             readonly property string wheel: modelData.id
 
             PanelSectionHeader {
-              text: wheelGroup.modelData.title + " KEY"
+              width: parent.width
+              horizontalAlignment: Text.AlignLeft
+              text: strings.t("panel.key." + wheelGroup.wheel)
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -629,8 +640,10 @@ Panel {
         }
 
         PanelSectionHeader {
+          width: parent.width
+          horizontalAlignment: Text.AlignLeft
           visible: root.peel !== null
-          text: "QUALITY"
+          text: strings.t("panel.quality")
           foreground: root.foreground
           fontFamily: root.fontFamily
         }
@@ -646,7 +659,7 @@ Panel {
             Button {
               required property var modelData
               required property int index
-              text: String(modelData.label)
+              text: strings.t("quality." + modelData.id, String(modelData.label))
               fontSize: Style.font.bodySmall
               foreground: root.foreground
               fontFamily: root.fontFamily
@@ -666,6 +679,7 @@ Panel {
           textFormat: Text.PlainText
           width: parent.width
           text: root.qualityDescription
+          horizontalAlignment: Text.AlignLeft
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
@@ -674,8 +688,10 @@ Panel {
 
         // ---------- Save to ----------
         PanelSectionHeader {
+          width: parent.width
+          horizontalAlignment: Text.AlignLeft
           visible: root.peel !== null && root.locationOptions.length > 0
-          text: "SAVE TO"
+          text: strings.t("panel.saveTo")
           foreground: root.foreground
           fontFamily: root.fontFamily
         }
@@ -691,7 +707,7 @@ Panel {
             Button {
               required property var modelData
               required property int index
-              text: String(modelData.label)
+              text: strings.t("output." + modelData.value, String(modelData.label))
               fontSize: Style.font.bodySmall
               foreground: root.foreground
               fontFamily: root.fontFamily
@@ -727,7 +743,8 @@ Panel {
             Text {
               textFormat: Text.PlainText
               Layout.fillWidth: true
-              text: root.folder !== "" ? root.folder : "No folder chosen"
+              text: root.folder !== "" ? root.folder : strings.t("panel.folder.none")
+              horizontalAlignment: Text.AlignLeft
               color: root.folder !== "" ? root.foreground : root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -736,7 +753,7 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              text: folderProc.running ? "Choosing…" : "Choose…"
+              text: strings.t(folderProc.running ? "panel.folder.choosing" : "panel.folder.choose")
               color: root.peelBlue
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -752,15 +769,9 @@ Panel {
           }
         }
 
-        Text {
-          visible: root.peel !== null && root.peel.bindsError !== "" && !root.heroIsError
-          textFormat: Text.PlainText
-          width: parent.width
-          text: root.peel ? root.peel.bindsError : ""
-          color: root.urgent
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.WordWrap
+        ErrorText {
+          visible: root.configError !== ""
+          text: strings.t("panel.notSaved.detail").arg(root.configError)
         }
 
         // ---------- Advanced ----------
@@ -768,8 +779,8 @@ Panel {
           visible: root.peel !== null && root.advancedFields.length > 0
           width: column.width
           section: "advanced"
-          title: "Advanced"
-          caption: root.overriddenKeys.length > 0 ? root.overriddenKeys.length + " customised" : "Fine-tune each format"
+          title: strings.t("panel.advanced")
+          caption: root.overriddenKeys.length > 0 ? root.counted("panel.customised", root.overriddenKeys.length) : strings.t("panel.advanced.caption")
           expanded: root.advancedOpen
           onActivated: root.advancedOpen = !root.advancedOpen
         }
@@ -805,7 +816,7 @@ Panel {
             visible: root.overriddenKeys.length > 0
             width: column.width
             section: "resetall"
-            title: root.resetting === "advanced" ? "Resetting…" : "Reset all to preset"
+            title: strings.t(root.resetting === "advanced" ? "panel.resetting" : "panel.advanced.reset")
           }
         }
 
@@ -814,8 +825,8 @@ Panel {
           visible: root.peel !== null && root.toolFieldsAll.length > 0
           width: column.width
           section: "tooloptions"
-          title: "Tool options"
-          caption: root.toolOverriddenKeys.length > 0 ? root.toolOverriddenKeys.length + " customised" : "Defaults for each tool"
+          title: strings.t("panel.toolOptions")
+          caption: root.toolOverriddenKeys.length > 0 ? root.counted("panel.customised", root.toolOverriddenKeys.length) : strings.t("panel.toolOptions.caption")
           expanded: root.toolOptionsOpen
           onActivated: root.toolOptionsOpen = !root.toolOptionsOpen
         }
@@ -851,7 +862,7 @@ Panel {
             visible: root.toolOverriddenKeys.length > 0
             width: column.width
             section: "toolresetall"
-            title: root.resetting === "tools" ? "Resetting…" : "Reset all tool options"
+            title: strings.t(root.resetting === "tools" ? "panel.resetting" : "panel.toolOptions.reset")
             tools: true
           }
         }
@@ -863,8 +874,10 @@ Panel {
         }
 
         PanelSectionHeader {
+          width: parent.width
+          horizontalAlignment: Text.AlignLeft
           visible: root.peel !== null
-          text: "RECENT"
+          text: strings.t("panel.recent")
           foreground: root.foreground
           fontFamily: root.fontFamily
         }
@@ -873,7 +886,8 @@ Panel {
           visible: root.peel !== null && root.recent.length === 0
           textFormat: Text.PlainText
           width: parent.width
-          text: "Nothing converted yet"
+          text: strings.t("panel.recent.empty")
+          horizontalAlignment: Text.AlignLeft
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
@@ -909,6 +923,7 @@ Panel {
                   textFormat: Text.PlainText
                   Layout.fillWidth: true
                   text: root.jobText(recentRow.modelData)
+                  horizontalAlignment: Text.AlignLeft
                   color: recentRow.failed ? root.urgent : root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -919,14 +934,30 @@ Panel {
                   textFormat: Text.PlainText
                   Layout.fillWidth: true
                   text: recentRow.failed
-                    ? (recentRow.modelData.error || "Conversion failed")
+                    ? (recentRow.modelData.error || strings.t("job.failed"))
                     : (recentRow.modelData.outputs && recentRow.modelData.outputs.length
                         ? root.basename(recentRow.modelData.outputs[0]) : "")
                   visible: text !== ""
+                  horizontalAlignment: Text.AlignLeft
                   color: recentRow.failed ? root.urgent : root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                   elide: Text.ElideMiddle
+                }
+
+                // Why the file is not where the settings say, for example.
+                Text {
+                  textFormat: Text.PlainText
+                  Layout.fillWidth: true
+                  text: recentRow.modelData.warning || ""
+                  visible: text !== ""
+                  horizontalAlignment: Text.AlignLeft
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 3
+                  elide: Text.ElideRight
                 }
               }
 
@@ -945,8 +976,20 @@ Panel {
     }
   }
 
+  component ErrorText: Text {
+    width: parent.width
+    horizontalAlignment: Text.AlignLeft
+    textFormat: Text.PlainText
+    color: root.urgent
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.bodySmall
+    wrapMode: Text.WordWrap
+  }
+
   // Dim, uppercase-free label for small headings inside a settings block.
   component SmallHeader: Text {
+    width: parent.width
+    horizontalAlignment: Text.AlignLeft
     textFormat: Text.PlainText
     color: root.dim
     font.family: root.fontFamily
@@ -1001,7 +1044,7 @@ Panel {
 
       Text {
         textFormat: Text.PlainText
-        text: disc.expanded ? "▾" : "▸"
+        text: disc.expanded ? "▾" : (Commons.I18n.rightToLeft ? "◂" : "▸")
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
@@ -1017,6 +1060,7 @@ Panel {
         textFormat: Text.PlainText
         Layout.fillWidth: true
         text: disc.caption
+        horizontalAlignment: Text.AlignLeft
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
@@ -1033,7 +1077,8 @@ Panel {
     }
   }
 
-  // One advanced field: label left, control right, reset when overridden.
+  // One advanced field: label left, control right, reset when overridden, and
+  // its description below. Chips too wide to stand beside the label wrap below it.
   component FieldRow: CursorSurface {
     id: fr
     required property var field
@@ -1041,33 +1086,86 @@ Panel {
     readonly property bool overridden: root.isOverridden(field)
     readonly property var value: root.effectiveValue(field)
     readonly property color valueColor: overridden ? root.peelBlue : root.dim
+    readonly property bool chips: root.isChips(field)
+    // All chips on one line: measured, since their text depends on the language.
+    readonly property real chipsLine: {
+      var total = 0
+      for (var i = 0; i < chipRepeater.count; i++) {
+        var chip = chipRepeater.itemAt(i)
+        if (chip) total += chip.implicitWidth + (i > 0 ? chipFlow.spacing : 0)
+      }
+      return Math.ceil(total)
+    }
+    readonly property bool chipsBelow: chips
+      && frLabel.implicitWidth + chipsLine + frReset.implicitWidth + 2 * frGrid.columnSpacing > frGrid.width
 
     hasCursor: root.focusSection === section && root.cursorActive
     onHasCursorChanged: if (fr.hasCursor) root.scrollItemIntoView(fr)
     foreground: root.foreground
-    implicitHeight: Math.max(frLabel.implicitHeight, frControls.implicitHeight) + Style.spacing.rowPaddingX
+    implicitHeight: frGrid.implicitHeight + Style.spacing.rowPaddingX
 
-    RowLayout {
+    GridLayout {
+      id: frGrid
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
       anchors.leftMargin: Style.space(10)
       anchors.rightMargin: Style.space(8)
-      spacing: Style.space(8)
+      columns: 3
+      columnSpacing: Style.space(6)
+      rowSpacing: Style.space(4)
 
       Text {
         id: frLabel
         textFormat: Text.PlainText
+        Layout.row: 0
+        Layout.column: 0
+        Layout.columnSpan: fr.chipsBelow ? 2 : 1
         Layout.fillWidth: true
-        text: fr.field.label
+        text: Labels.fieldLabel(strings, fr.field)
+        horizontalAlignment: Text.AlignLeft
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
         elide: Text.ElideRight
       }
 
+      // enum with few choices (Labels.usesChips)
+      Flow {
+        id: chipFlow
+        visible: fr.chips
+        Layout.row: fr.chipsBelow ? 1 : 0
+        Layout.column: fr.chipsBelow ? 0 : 1
+        Layout.columnSpan: fr.chipsBelow ? 3 : 1
+        Layout.fillWidth: fr.chipsBelow
+        Layout.preferredWidth: fr.chipsBelow ? frGrid.width : fr.chipsLine
+        spacing: Style.space(4)
+
+        Repeater {
+          id: chipRepeater
+          model: fr.chips ? fr.field.choices : []
+          Button {
+            required property var modelData
+            required property int index
+            text: Labels.choiceLabel(strings, fr.field, modelData)
+            fontSize: Style.font.bodySmall
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            horizontalPadding: Style.spacing.sm
+            verticalPadding: Style.spacing.controlPaddingY
+            bordered: true
+            active: String(modelData.value) === String(fr.value)
+            hasCursor: root.cursorAt(fr.section, index)
+            onClicked: root.setField(fr.field, modelData.value)
+            onHovered: function(isHovered) { if (isHovered) root.setCursor(fr.section, index) }
+          }
+        }
+      }
+
       RowLayout {
-        id: frControls
+        visible: !fr.chips
+        Layout.row: 0
+        Layout.column: 1
         spacing: Style.space(4)
 
         // integer stepper
@@ -1094,30 +1192,10 @@ Panel {
           onClicked: { root.setCursor(fr.section, 0); root.stepField(fr.field, 1) }
         }
 
-        // enum, few choices: chips
-        Repeater {
-          model: root.isChips(fr.field) ? fr.field.choices : []
-          Button {
-            required property var modelData
-            required property int index
-            text: String(modelData.label)
-            fontSize: Style.font.bodySmall
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            horizontalPadding: Style.spacing.sm
-            verticalPadding: Style.spacing.controlPaddingY
-            bordered: true
-            active: String(modelData.value) === String(fr.value)
-            hasCursor: root.cursorAt(fr.section, index)
-            onClicked: root.setField(fr.field, modelData.value)
-            onHovered: function(isHovered) { if (isHovered) root.setCursor(fr.section, index) }
-          }
-        }
-
-        // enum, many choices: cycle
+        // enum with more: cycle
         GlyphButton {
           visible: root.isCycle(fr.field)
-          text: "◂"
+          text: Commons.I18n.rightToLeft ? "▸" : "◂"
           onClicked: { root.setCursor(fr.section, 0); root.cycleField(fr.field, -1) }
         }
         Text {
@@ -1132,7 +1210,7 @@ Panel {
         }
         GlyphButton {
           visible: root.isCycle(fr.field)
-          text: "▸"
+          text: Commons.I18n.rightToLeft ? "◂" : "▸"
           onClicked: { root.setCursor(fr.section, 0); root.cycleField(fr.field, 1) }
         }
 
@@ -1144,15 +1222,33 @@ Panel {
           foreground: root.foreground
           opacity: fr.overridden ? 1.0 : 0.6
         }
+      }
 
-        // reset (keeps its width so rows line up)
-        GlyphButton {
-          text: "↺"
-          opacity: fr.overridden ? 0.9 : 0.0
-          enabledLook: fr.overridden
-          color: root.peelBlue
-          onClicked: root.resetField(fr.field)
-        }
+      // reset (keeps its width so rows line up)
+      GlyphButton {
+        id: frReset
+        Layout.row: 0
+        Layout.column: 2
+        text: "↺"
+        opacity: fr.overridden ? 0.9 : 0.0
+        enabledLook: fr.overridden
+        color: root.peelBlue
+        onClicked: root.resetField(fr.field)
+      }
+
+      Text {
+        visible: text !== ""
+        textFormat: Text.PlainText
+        Layout.row: 2
+        Layout.column: 0
+        Layout.columnSpan: 3
+        Layout.fillWidth: true
+        text: Labels.fieldDescription(strings, fr.field)
+        horizontalAlignment: Text.AlignLeft
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
       }
     }
 
@@ -1160,7 +1256,7 @@ Panel {
       anchors.fill: parent
       z: -1
       hoverEnabled: true
-      onEntered: root.setCursor(fr.section, root.isChips(fr.field) ? root.landingIndex(fr.section) : 0)
+      onEntered: root.setCursor(fr.section, fr.chips ? root.landingIndex(fr.section) : 0)
       onClicked: {
         if (fr.field.type === "boolean") root.setField(fr.field, !fr.value)
       }

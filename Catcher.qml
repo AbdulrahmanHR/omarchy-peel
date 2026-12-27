@@ -4,6 +4,7 @@ import Quickshell.Hyprland
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
+import "Labels.js" as Labels
 
 // The drop target that exists only while a wheel is armed.
 //
@@ -26,6 +27,8 @@ Item {
 
   property var service: null
 
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
   property bool mapped: false
   property bool dragInside: false
   property bool keyboardMode: false
@@ -33,6 +36,7 @@ Item {
   property var paths: []
   property var convertSegments: []
   property var toolSegments: []
+  property var missingPrograms: []
   property bool loadingTargets: false
   property bool loadingTools: false
   property bool wheelPlaced: false
@@ -51,27 +55,26 @@ Item {
     return []
   }
 
+  // Every wheel has a tab, also one whose key is "off": that only takes away its
+  // drag key, and Tab or its tab still reach it. Its keycap is then left out.
   readonly property var modes: {
-    var keys = service && service.config ? service.config.keys : {}
-    var list = []
-    var all = [["convert", "Convert"], ["tools", "Tools"], ["actions", "Actions"]]
-    for (var i = 0; i < all.length; i++) {
-      var key = keys[all[i][0]] || "off"
-      if (key !== "off") list.push({ id: all[i][0], label: all[i][1], key: key.replace(/_[LR]$/, "") })
-    }
-    return list
+    var keys = service && service.config && service.config.keys ? service.config.keys : {}
+    return ["convert", "tools", "actions"].map(function(id) {
+      var key = String(keys[id] || "off")
+      return { id: id, label: strings.t("wheel." + id), key: key === "off" ? "" : key.replace(/_[LR]$/, "").replace("Control", "Ctrl") }
+    })
   }
 
   readonly property string title: {
     if (mode === "convert") {
       if (loadingTargets) return "…"
-      return convertSegments.length ? "Convert" : "Nothing to convert"
+      return convertSegments.length ? strings.t("wheel.convert") : strings.t("wheel.convert.empty")
     }
     if (mode === "tools") {
       if (loadingTools) return "…"
-      return toolSegments.length ? "Tools" : "No tools"
+      return toolSegments.length ? strings.t("wheel.tools") : strings.t("wheel.tools.empty")
     }
-    return "Actions"
+    return strings.t("wheel.actions")
   }
 
   function arm(wheel) {
@@ -132,8 +135,10 @@ Item {
       root.loadingTargets = false
       root.convertSegments = list
     })
-    service.targetsFor("tools", paths, function(list) {
+    missingPrograms = []
+    service.targetsFor("tools", paths, function(list, missing) {
       if (gen !== root.generation) return
+      root.missingPrograms = missing || []
       root.loadingTools = false
       root.toolSegments = list
     })
@@ -213,7 +218,7 @@ Item {
     for (var i = 0; i < urls.length; i++) {
       var url = String(urls[i])
       if (url.indexOf("file://") !== 0) continue
-      var path = decodeURIComponent(url.substring(7).replace(/^localhost/, ""))
+      var path = Labels.decodePath(url.substring(7).replace(/^localhost/, ""))
       if (path.charAt(0) === "/" && out.indexOf(path) < 0) out.push(path)
     }
     return out
@@ -310,6 +315,8 @@ Item {
       id: keys
       focus: root.keyboardMode && !root.optionsOpen
       Keys.onPressed: (event) => {
+        // Left and Right turn around the ring as it is drawn, which is the same
+        // way round in every language, so they are not swapped (Util.readingKey).
         if (event.key === Qt.Key_Escape) root.disarm()
         else if (event.key === Qt.Key_Left || event.key === Qt.Key_Up) wheel_.step(-1)
         else if (event.key === Qt.Key_Right || event.key === Qt.Key_Down) wheel_.step(1)
@@ -324,24 +331,21 @@ Item {
 
     Wheel {
       id: wheel_
-      width: (outerRadius + 48) * 2
+      width: (outerRadius + Style.space(48)) * 2
       height: implicitHeight
-      idleHint: root.keyboardMode ? "Arrows pick · Enter applies\nTab switches · Esc closes"
-                                  : "Drop on a segment\nDrop here to cancel"
+      idleHint: root.mode === "tools" && !root.toolSegments.length && !root.loadingTools && root.missingPrograms.length
+        ? strings.t("wheel.tools.missing").arg(root.missingPrograms.join(", "))
+        : strings.t(root.keyboardMode ? "wheel.hint.keyboard" : "wheel.hint.drag")
+      tabHint: strings.t("wheel.hint.tabs")
       visible: root.wheelPlaced && !root.optionsOpen
       opacity: visible ? 1 : 0
-      Behavior on opacity { NumberAnimation { duration: 90 } }
+      Behavior on opacity { NumberAnimation { duration: Style.duration(90); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
       segments: root.mapped ? root.segments : []
       title: root.title
       modes: root.modes
       currentMode: root.mode
-      // Omarchy's theme inside omarchy-shell; fixed colours when run standalone
-      // (a plain `qs -p` config), where qs.Commons does not resolve.
+      // The rest of its colours and fonts follow the theme by default.
       accent: "#4a9eff"  // Peel blue, whatever the theme
-      background: Commons.Color.background ? Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 0.92) : "#eb101315"
-      foreground: Commons.Color.foreground || "#cacccc"
-      dim: Commons.Color.muted || "#707880"
-      fontFamily: Style.fontFamily || ""
     }
 
     // A click outside the card cancels.
@@ -355,14 +359,14 @@ Item {
       id: optionsCard
       service: root.service
       maxHeight: window.height * 0.8
-      x: Math.max(8, Math.min(window.width - width - 8, wheel_.x + wheel_.cx - width / 2))
-      y: Math.max(8, Math.min(window.height - height - 8, wheel_.y + wheel_.cy - height / 2))
+      readonly property real edge: Style.space(8)
+      // Placed at the pointer, so x is a screen position and is not mirrored;
+      // what is inside the card is.
+      LayoutMirroring.enabled: Commons.I18n.rightToLeft
+      LayoutMirroring.childrenInherit: true
+      x: Math.max(edge, Math.min(window.width - width - edge, wheel_.x + wheel_.cx - width / 2))
+      y: Math.max(edge, Math.min(window.height - height - edge, wheel_.y + wheel_.cy - height / 2))
       accent: "#4a9eff"
-      background: Commons.Color.background ? Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 1) : "#101315"
-      foreground: Commons.Color.foreground || "#cacccc"
-      dim: Commons.Color.muted || "#707880"
-      warn: "#e8a64a"
-      fontFamily: Style.fontFamily || ""
       onCancelRequested: root.disarm()
       onRunRequested: (opts, saved) => {
         root.service.enqueue("tools", optionsCard.toolId, optionsCard.toolLabel, optionsCard.order, opts)

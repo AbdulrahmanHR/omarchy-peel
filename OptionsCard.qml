@@ -1,7 +1,11 @@
 import QtQuick
+import qs.Commons
+import qs.Commons as Commons
+import "Labels.js" as Labels
 
 // Options card for a tool with settings (Split pages, Rotate, Compress, ...).
-// Standalone like Wheel.qml: no qs.Commons here; Catcher passes the colours in.
+// Catcher mirrors it for right-to-left languages, so what is inside is placed
+// with anchors and full-width rows, not by x.
 //
 // Contract: docs/tool-options.md. The card is driven by field definitions
 // (`peel config --json` options.tools) and talks to the service only for
@@ -17,14 +21,18 @@ Item {
 
     property var service: null
 
+    Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+    readonly property bool mirrored: Commons.I18n.rightToLeft
+
     property color accent: "#4a9eff"
     // Text and outlines on the accent: fixed dark, as in Wheel.qml.
     property color accentInk: "#0b0f14"
-    property color background: "#1e1e2e"
-    property color foreground: "#cdd6f4"
-    property color dim: "#6c7086"
-    property color warn: "#e8a64a"
-    property string fontFamily: ""
+    property color background: Commons.Color.background
+    property color foreground: Commons.Color.foreground
+    // Faded text, not Color.muted: that is under 2.5:1 on most themes.
+    property color dim: Util.alpha(foreground, 0.7)
+    property color warn: Commons.Color.warning
+    property string fontFamily: Style.font.family
 
     // Set by begin()
     property string toolId: ""
@@ -72,23 +80,24 @@ Item {
             if (fields[i].perFile === true && isShown(fields[i])) return order.length > 0
         return false
     }
-    readonly property real listHeight: Math.min(order.length * 32, 192,
-        Math.max(64, maxHeight > 0 ? maxHeight - 420 : 192))
+    readonly property real rowHeight: Style.space(32)
+    readonly property real listHeight: Math.min(order.length * rowHeight, 6 * rowHeight,
+        Math.max(2 * rowHeight, maxHeight > 0 ? maxHeight - Style.space(420) : 6 * rowHeight))
     readonly property bool canRun: !pending && checkOk
-    readonly property color line: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.14)
-    readonly property color chipFill: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.10)
+    readonly property color line: Util.alpha(foreground, 0.14)
+    readonly property color chipFill: Util.alpha(foreground, 0.10)
 
-    width: 360
-    height: content.implicitHeight + 32
+    width: Style.space(360)
+    height: content.implicitHeight + 2 * content.y
     visible: false
     focus: true
 
     readonly property string fileName: {
         if (paths.length === 1) return String(paths[0]).split("/").pop()
-        return paths.length + " files"
+        return Labels.fill(strings.tn("card.files.count", paths.length), [Commons.I18n.formatNumber(paths.length)])
     }
     readonly property string subtitle: pageCount > 0
-        ? fileName + "  ·  " + pageCount + (pageCount === 1 ? " page" : " pages")
+        ? Labels.fill(strings.tn("card.pages.count", pageCount), [Commons.I18n.formatNumber(pageCount), fileName])
         : fileName
 
     // --- lifecycle ------------------------------------------------------------
@@ -258,7 +267,7 @@ Item {
     function choiceLabel(f, value) {
         var list = f.choices || []
         for (var i = 0; i < list.length; i++)
-            if (String(list[i].value) === String(value)) return String(list[i].label)
+            if (String(list[i].value) === String(value)) return Labels.choiceLabel(strings, f, list[i])
         return String(value)
     }
 
@@ -424,7 +433,8 @@ Item {
 
     // inText: the pages box has focus, so Left/Right/Space belong to it.
     function handleKey(event, inText) {
-        var key = event.key
+        // Left and Right as they read; swapped in a mirrored card.
+        var key = Util.readingKey(event)
         if (key === Qt.Key_Escape) { cancelRequested(); return true }
         var back = key === Qt.Key_Backtab || (key === Qt.Key_Tab && (event.modifiers & Qt.ShiftModifier))
         if (focusStop === filesStop) {
@@ -483,18 +493,18 @@ Item {
     component Ring: Rectangle {
         property bool on: false
         anchors.fill: parent
-        anchors.margins: -4
-        radius: 10
+        anchors.margins: -Style.space(4)
+        radius: Style.space(10)
         color: "transparent"
-        border.width: on ? 2 : 0
+        border.width: on ? Style.space(2) : 0
         border.color: card.accent
     }
 
     Rectangle {
         anchors.fill: parent
-        radius: 18
+        radius: Style.space(18)
         color: card.background
-        border.width: 1
+        border.width: Style.spacing.hairline
         border.color: card.line
     }
 
@@ -503,32 +513,34 @@ Item {
 
     Column {
         id: content
-        x: 16
-        y: 16
-        width: parent.width - 32
-        spacing: 12
+        x: Style.space(16)
+        y: Style.space(16)
+        width: parent.width - Style.space(32)
+        spacing: Style.space(12)
 
         Column {
             width: parent.width
-            spacing: 2
+            spacing: Style.space(2)
             Text {
                 width: parent.width
                 text: card.toolLabel
+                horizontalAlignment: Text.AlignLeft
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: card.foreground
                 font.family: card.fontFamily
-                font.pixelSize: 18
+                font.pixelSize: Style.fontPx(1.5)
                 font.bold: true
             }
             Text {
                 width: parent.width
                 text: card.subtitle
+                horizontalAlignment: Text.AlignLeft
                 textFormat: Text.PlainText
                 elide: Text.ElideMiddle
                 color: card.dim
                 font.family: card.fontFamily
-                font.pixelSize: 13
+                font.pixelSize: Style.font.subtitle
             }
         }
 
@@ -536,34 +548,37 @@ Item {
         Column {
             visible: card.hasFiles
             width: parent.width
-            spacing: 6
+            spacing: Style.space(6)
 
             Row {
-                spacing: 6
+                width: parent.width
+                spacing: Style.space(6)
                 Text {
+                    textFormat: Text.PlainText
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "Files"
+                    text: strings.t("card.files")
                     color: card.dim
                     font.family: card.fontFamily
-                    font.pixelSize: 12
-                    width: 60
+                    font.pixelSize: Style.font.body
+                    width: Math.max(implicitWidth, Style.space(60))
                 }
                 Repeater {
-                    model: [["Name A→Z", 0], ["Reverse", 1]]
+                    model: [[strings.t("card.sort.name"), 0], [strings.t("card.sort.reverse"), 1]]
                     delegate: Rectangle {
                         id: orderChip
                         required property var modelData
-                        width: orderChipText.implicitWidth + 20
-                        height: 24
-                        radius: 12
+                        width: orderChipText.implicitWidth + Style.space(20)
+                        height: Style.space(24)
+                        radius: Style.space(12)
                         color: card.chipFill
                         Text {
                             id: orderChipText
+                            textFormat: Text.PlainText
                             anchors.centerIn: parent
                             text: orderChip.modelData[0]
                             color: card.foreground
                             font.family: card.fontFamily
-                            font.pixelSize: 12
+                            font.pixelSize: Style.font.body
                         }
                         MouseArea {
                             anchors.fill: parent
@@ -576,7 +591,7 @@ Item {
             Item {
                 width: parent.width
                 height: card.listHeight
-                Ring { on: card.focusStop === card.filesStop && !card.rowEditing; anchors.margins: -3 }
+                Ring { on: card.focusStop === card.filesStop && !card.rowEditing; anchors.margins: -Style.space(3) }
 
                 ListView {
                     id: fileView
@@ -593,11 +608,11 @@ Item {
                         required property int index
                         readonly property bool current: card.selectedRow === index
                         property alias input: fileInput
-                        width: fileView.width - (fileView.interactive ? 6 : 0)
-                        height: 32
-                        radius: 8
+                        width: fileView.width - (fileView.interactive ? Style.space(6) : 0)
+                        height: card.rowHeight
+                        radius: Style.space(8)
                         color: current ? card.chipFill : "transparent"
-                        border.width: current && card.focusStop === card.filesStop ? 1 : 0
+                        border.width: current && card.focusStop === card.filesStop ? Style.spacing.hairline : 0
                         border.color: card.accent
 
                         MouseArea {
@@ -606,56 +621,65 @@ Item {
                         }
                         Text {
                             id: posText
-                            x: 6
-                            width: 18
+                            textFormat: Text.PlainText
+                            anchors.left: parent.left
+                            anchors.leftMargin: Style.space(6)
+                            width: Style.space(18)
                             height: parent.height
                             verticalAlignment: Text.AlignVCenter
-                            text: String(fileRow.index + 1)
+                            text: Commons.I18n.formatNumber(fileRow.index + 1)
+                            horizontalAlignment: Text.AlignLeft
                             color: card.dim
                             font.family: card.fontFamily
-                            font.pixelSize: 12
+                            font.pixelSize: Style.font.body
                         }
                         Text {
-                            x: 26
-                            width: parent.width - 26 - 22 - 22 - 80 - 40 - 12
+                            anchors.left: posText.right
+                            anchors.leftMargin: Style.space(2)
+                            anchors.right: countText.left
+                            anchors.rightMargin: Style.space(4)
                             height: parent.height
                             verticalAlignment: Text.AlignVCenter
                             text: fileRow.modelData.split("/").pop()
+                            horizontalAlignment: Text.AlignLeft
                             textFormat: Text.PlainText
                             elide: Text.ElideMiddle
                             color: card.foreground
                             font.family: card.fontFamily
-                            font.pixelSize: 13
+                            font.pixelSize: Style.font.subtitle
                         }
                         Text {
                             id: countText
+                            textFormat: Text.PlainText
                             anchors.right: fileBox.left
-                            anchors.rightMargin: 4
-                            width: 36
+                            anchors.rightMargin: Style.space(4)
+                            width: Style.space(36)
                             height: parent.height
                             horizontalAlignment: Text.AlignRight
                             verticalAlignment: Text.AlignVCenter
-                            text: card.pageByPath[fileRow.modelData] !== undefined ? card.pageByPath[fileRow.modelData] + " p" : ""
+                            readonly property var pages: card.pageByPath[fileRow.modelData]
+                            text: pages !== undefined ? Labels.fill(strings.tn("card.pages.short", pages), [Commons.I18n.formatNumber(pages)]) : ""
                             color: card.dim
                             font.family: card.fontFamily
-                            font.pixelSize: 12
+                            font.pixelSize: Style.font.body
                         }
                         Rectangle {
                             id: fileBox
                             anchors.right: upBtn.left
-                            anchors.rightMargin: 4
+                            anchors.rightMargin: Style.space(4)
                             anchors.verticalCenter: parent.verticalCenter
-                            width: 76
-                            height: 24
-                            radius: 6
-                            color: Qt.rgba(card.foreground.r, card.foreground.g, card.foreground.b, 0.10)
-                            border.width: fileInput.activeFocus ? 2 : 0
+                            width: Style.space(76)
+                            height: Style.space(24)
+                            radius: Style.space(6)
+                            color: card.chipFill
+                            border.width: fileInput.activeFocus ? Style.space(2) : 0
                             border.color: card.accent
                             TextInput {
                                 id: fileInput
                                 anchors.fill: parent
-                                anchors.leftMargin: 6
-                                anchors.rightMargin: 6
+                                anchors.leftMargin: Style.space(6)
+                                anchors.rightMargin: Style.space(6)
+                                horizontalAlignment: TextInput.AlignLeft
                                 verticalAlignment: TextInput.AlignVCenter
                                 clip: true
                                 maximumLength: 500
@@ -664,7 +688,7 @@ Item {
                                 selectionColor: card.accent
                                 selectedTextColor: card.accentInk
                                 font.family: card.fontFamily
-                                font.pixelSize: 12
+                                font.pixelSize: Style.font.body
                                 text: String(card.perFileText[fileRow.modelData] || "")
                                 onTextEdited: card.setFileText(fileRow.modelData, text)
                                 onActiveFocusChanged: if (activeFocus) {
@@ -674,55 +698,59 @@ Item {
                                 }
                                 Keys.onPressed: (event) => { event.accepted = card.handleKey(event, true) }
                                 Text {
+                                    textFormat: Text.PlainText
                                     anchors.fill: parent
+                                    horizontalAlignment: Text.AlignLeft
                                     verticalAlignment: Text.AlignVCenter
                                     visible: fileInput.text.length === 0
-                                    text: "All"
+                                    text: strings.t("card.pages.all")
                                     color: card.dim
                                     font.family: card.fontFamily
-                                    font.pixelSize: 12
+                                    font.pixelSize: Style.font.body
                                 }
                             }
                         }
                         Text {
                             id: upBtn
+                            textFormat: Text.PlainText
                             anchors.right: downBtn.left
-                            width: 22
+                            width: Style.space(22)
                             height: parent.height
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                             text: "↑"
                             opacity: fileRow.index > 0 ? 1 : 0.3
                             color: card.foreground
-                            font.pixelSize: 15
+                            font.pixelSize: Style.fontPx(1.25)
                             MouseArea { anchors.fill: parent; onClicked: { card.setStop(card.filesStop); card.moveFile(fileRow.index, fileRow.index - 1) } }
                         }
                         Text {
                             id: downBtn
+                            textFormat: Text.PlainText
                             anchors.right: parent.right
-                            width: 22
+                            width: Style.space(22)
                             height: parent.height
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                             text: "↓"
                             opacity: fileRow.index < card.order.length - 1 ? 1 : 0.3
                             color: card.foreground
-                            font.pixelSize: 15
+                            font.pixelSize: Style.fontPx(1.25)
                             MouseArea { anchors.fill: parent; onClicked: { card.setStop(card.filesStop); card.moveFile(fileRow.index, fileRow.index + 1) } }
                         }
                     }
+                }
 
-                    // Scroll position, when the list is longer than its box
-                    Rectangle {
-                        visible: fileView.interactive
-                        x: fileView.width - 4
-                        width: 3
-                        radius: 1.5
-                        color: card.dim
-                        opacity: 0.6
-                        y: fileView.visibleArea.yPosition * fileView.height
-                        height: Math.max(12, fileView.visibleArea.heightRatio * fileView.height)
-                    }
+                // Scroll position, when the list is longer than its box
+                Rectangle {
+                    visible: fileView.interactive
+                    x: parent.width - width - Style.space(1)
+                    width: Style.space(3)
+                    radius: width / 2
+                    color: card.dim
+                    opacity: 0.6
+                    y: fileView.visibleArea.yPosition * fileView.height
+                    height: Math.max(Style.space(12), fileView.visibleArea.heightRatio * fileView.height)
                 }
             }
         }
@@ -737,56 +765,71 @@ Item {
 
                 readonly property var field: modelData
                 readonly property string kind: {
-                    if (field.type === "enum") return (field.choices || []).length <= 6 ? "chips" : "cycle"
+                    if (field.type === "enum") return Labels.usesChips(field) ? "chips" : "cycle"
                     return field.type
                 }
                 readonly property bool stopped: card.focusStop === index
 
                 visible: card.isRow(field)
                 width: parent.width
-                spacing: 6
+                spacing: Style.space(6)
 
                 Text {
-                    text: row.field.label
+                    width: parent.width
+                    text: Labels.fieldLabel(strings, row.field)
                     textFormat: Text.PlainText
+                    horizontalAlignment: Text.AlignLeft
+                    elide: Text.ElideRight
                     color: card.dim
                     font.family: card.fontFamily
-                    font.pixelSize: 12
+                    font.pixelSize: Style.font.body
+                }
+
+                Text {
+                    width: parent.width
+                    visible: text !== ""
+                    text: Labels.fieldDescription(strings, row.field)
+                    textFormat: Text.PlainText
+                    horizontalAlignment: Text.AlignLeft
+                    wrapMode: Text.WordWrap
+                    color: card.dim
+                    font.family: card.fontFamily
+                    font.pixelSize: Style.font.caption
                 }
 
                 Item {
                     id: ctl
                     width: parent.width
-                    height: row.kind === "chips" ? chips.implicitHeight : 32
+                    height: row.kind === "chips" ? chips.implicitHeight : Style.space(32)
 
                     Ring { on: row.stopped && row.kind !== "chips" && row.kind !== "pages" }
 
-                    // enum, up to 4 choices
+                    // enum with few choices (Labels.usesChips)
                     Flow {
                         id: chips
                         visible: row.kind === "chips"
                         width: parent.width
-                        spacing: 6
+                        spacing: Style.space(6)
                         Repeater {
                             model: row.field.choices || []
                             delegate: Rectangle {
                                 id: chip
                                 required property var modelData
                                 readonly property bool selected: String(modelData.value) === String(card.values[row.field.key])
-                                width: chipText.implicitWidth + 24
-                                height: 30
-                                radius: 15
+                                width: chipText.implicitWidth + Style.space(24)
+                                height: Style.space(30)
+                                radius: Style.space(15)
                                 color: selected ? card.accent : card.chipFill
-                                border.width: row.stopped && selected ? 2 : 0
+                                border.width: row.stopped && selected ? Style.space(2) : 0
                                 border.color: card.foreground
                                 Text {
                                     id: chipText
                                     anchors.centerIn: parent
-                                    text: String(chip.modelData.label)
+                                    text: Labels.choiceLabel(strings, row.field, chip.modelData)
                                     textFormat: Text.PlainText
                                     color: chip.selected ? card.accentInk : card.foreground
                                     font.family: card.fontFamily
-                                    font.pixelSize: 13
+                                    font.pixelSize: Style.font.subtitle
                                     font.bold: chip.selected
                                 }
                                 MouseArea {
@@ -799,26 +842,27 @@ Item {
                     Ring {
                         visible: row.kind === "chips"
                         on: row.stopped
-                        anchors.margins: -3
-                        radius: 18
+                        anchors.margins: -Style.space(3)
+                        radius: Style.space(18)
                     }
 
-                    // enum, more than 4 choices
+                    // enum with more
                     Row {
                         visible: row.kind === "cycle"
                         anchors.fill: parent
                         Text {
-                            width: 36; height: parent.height
-                            text: "‹"
+                            textFormat: Text.PlainText
+                            width: Style.space(36); height: parent.height
+                            text: card.mirrored ? "›" : "‹"
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                             color: card.foreground
                             font.family: card.fontFamily
-                            font.pixelSize: 22
+                            font.pixelSize: Style.fontPx(1.833)
                             MouseArea { anchors.fill: parent; onClicked: { card.setStop(row.index); card.cycle(row.field, -1) } }
                         }
                         Text {
-                            width: parent.width - 72; height: parent.height
+                            width: parent.width - Style.space(72); height: parent.height
                             text: card.choiceLabel(row.field, card.values[row.field.key])
                             textFormat: Text.PlainText
                             horizontalAlignment: Text.AlignHCenter
@@ -826,17 +870,18 @@ Item {
                             elide: Text.ElideRight
                             color: card.foreground
                             font.family: card.fontFamily
-                            font.pixelSize: 14
+                            font.pixelSize: Style.font.title
                             font.bold: true
                         }
                         Text {
-                            width: 36; height: parent.height
-                            text: "›"
+                            textFormat: Text.PlainText
+                            width: Style.space(36); height: parent.height
+                            text: card.mirrored ? "‹" : "›"
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                             color: card.foreground
                             font.family: card.fontFamily
-                            font.pixelSize: 22
+                            font.pixelSize: Style.fontPx(1.833)
                             MouseArea { anchors.fill: parent; onClicked: { card.setStop(row.index); card.cycle(row.field, 1) } }
                         }
                     }
@@ -846,35 +891,38 @@ Item {
                         visible: row.kind === "integer"
                         anchors.fill: parent
                         Rectangle {
-                            width: 36; height: parent.height; radius: 8; color: card.chipFill
+                            width: Style.space(36); height: parent.height; radius: Style.space(8); color: card.chipFill
                             Text {
+                                textFormat: Text.PlainText
                                 anchors.centerIn: parent
                                 text: "−"
                                 color: card.foreground
                                 font.family: card.fontFamily
-                                font.pixelSize: 20
+                                font.pixelSize: Style.fontPx(1.667)
                             }
                             MouseArea { anchors.fill: parent; onClicked: { card.setStop(row.index); card.stepInt(row.field, -1) } }
                         }
                         Text {
-                            width: parent.width - 72; height: parent.height
-                            text: String(card.values[row.field.key]) + (row.field.unit ? " " + row.field.unit : "")
+                            width: parent.width - Style.space(72); height: parent.height
+                            readonly property string number: Commons.I18n.formatNumber(card.values[row.field.key])
+                            text: row.field.unit ? Labels.fill(strings.t("number.withUnit"), [number, row.field.unit]) : number
                             textFormat: Text.PlainText
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                             color: card.foreground
                             font.family: card.fontFamily
-                            font.pixelSize: 14
+                            font.pixelSize: Style.font.title
                             font.bold: true
                         }
                         Rectangle {
-                            width: 36; height: parent.height; radius: 8; color: card.chipFill
+                            width: Style.space(36); height: parent.height; radius: Style.space(8); color: card.chipFill
                             Text {
+                                textFormat: Text.PlainText
                                 anchors.centerIn: parent
                                 text: "+"
                                 color: card.foreground
                                 font.family: card.fontFamily
-                                font.pixelSize: 20
+                                font.pixelSize: Style.fontPx(1.667)
                             }
                             MouseArea { anchors.fill: parent; onClicked: { card.setStop(row.index); card.stepInt(row.field, 1) } }
                         }
@@ -883,15 +931,16 @@ Item {
                     // boolean
                     Row {
                         visible: row.kind === "boolean"
+                        width: parent.width
                         anchors.verticalCenter: parent.verticalCenter
-                        spacing: 10
+                        spacing: Style.space(10)
                         Rectangle {
-                            width: 42; height: 24; radius: 12
+                            width: Style.space(42); height: Style.space(24); radius: Style.space(12)
                             color: card.isOn(card.values[row.field.key]) ? card.accent : card.chipFill
                             Rectangle {
-                                width: 18; height: 18; radius: 9
-                                y: 3
-                                x: card.isOn(card.values[row.field.key]) ? 21 : 3
+                                width: Style.space(18); height: Style.space(18); radius: Style.space(9)
+                                anchors.verticalCenter: parent.verticalCenter
+                                x: card.isOn(card.values[row.field.key]) !== card.mirrored ? parent.width - width - Style.space(3) : Style.space(3)
                                 color: card.isOn(card.values[row.field.key]) ? card.accentInk : card.foreground
                             }
                             MouseArea {
@@ -900,11 +949,12 @@ Item {
                             }
                         }
                         Text {
+                            textFormat: Text.PlainText
                             anchors.verticalCenter: parent.verticalCenter
-                            text: card.isOn(card.values[row.field.key]) ? "On" : "Off"
+                            text: card.isOn(card.values[row.field.key]) ? strings.t("card.on") : strings.t("card.off")
                             color: card.foreground
                             font.family: card.fontFamily
-                            font.pixelSize: 13
+                            font.pixelSize: Style.font.subtitle
                         }
                     }
 
@@ -912,15 +962,16 @@ Item {
                     Rectangle {
                         visible: row.kind === "pages"
                         anchors.fill: parent
-                        radius: 8
+                        radius: Style.space(8)
                         color: card.chipFill
-                        border.width: row.stopped ? 2 : 0
+                        border.width: row.stopped ? Style.space(2) : 0
                         border.color: card.accent
                         TextInput {
                             id: pagesBox
                             anchors.fill: parent
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 10
+                            anchors.leftMargin: Style.space(10)
+                            anchors.rightMargin: Style.space(10)
+                            horizontalAlignment: TextInput.AlignLeft
                             verticalAlignment: TextInput.AlignVCenter
                             clip: true
                             maximumLength: 500
@@ -929,7 +980,7 @@ Item {
                             selectionColor: card.accent
                             selectedTextColor: card.accentInk
                             font.family: card.fontFamily
-                            font.pixelSize: 14
+                            font.pixelSize: Style.font.title
                             text: String(card.values[row.field.key] === undefined ? "" : card.values[row.field.key])
                             onTextEdited: card.setValue(row.field.key, text)
                             onActiveFocusChanged: if (activeFocus) card.focusStop = row.index
@@ -941,14 +992,15 @@ Item {
                             }
                             Text {
                                 anchors.fill: parent
+                                horizontalAlignment: Text.AlignLeft
                                 verticalAlignment: Text.AlignVCenter
                                 visible: pagesBox.text.length === 0
-                                text: row.field.placeholder || ""
+                                text: Labels.fieldPlaceholder(strings, row.field)
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
                                 color: card.dim
                                 font.family: card.fontFamily
-                                font.pixelSize: 14
+                                font.pixelSize: Style.font.title
                             }
                         }
                     }
@@ -956,25 +1008,27 @@ Item {
 
                 // Quick picks for a pages box
                 Row {
+                    width: parent.width
                     visible: row.kind === "pages"
-                    spacing: 6
+                    spacing: Style.space(6)
                     Repeater {
-                        model: [["All", ""], ["Odd", "odd"], ["Even", "even"]]
+                        model: [[strings.t("card.pages.all"), ""], [strings.t("card.pages.odd"), "odd"], [strings.t("card.pages.even"), "even"]]
                         delegate: Rectangle {
                             id: quick
                             required property var modelData
                             readonly property bool selected: String(card.values[row.field.key] === undefined ? "" : card.values[row.field.key]).trim().toLowerCase() === modelData[1]
-                            width: quickText.implicitWidth + 20
-                            height: 24
-                            radius: 12
+                            width: quickText.implicitWidth + Style.space(20)
+                            height: Style.space(24)
+                            radius: Style.space(12)
                             color: selected ? card.accent : card.chipFill
                             Text {
                                 id: quickText
+                                textFormat: Text.PlainText
                                 anchors.centerIn: parent
                                 text: quick.modelData[0]
                                 color: quick.selected ? card.accentInk : card.foreground
                                 font.family: card.fontFamily
-                                font.pixelSize: 12
+                                font.pixelSize: Style.font.body
                             }
                             MouseArea {
                                 anchors.fill: parent
@@ -989,58 +1043,63 @@ Item {
         // Live preview of what Run would do
         Text {
             width: parent.width
-            text: card.error !== "" ? card.error : (card.summary !== "" ? card.summary : (card.pending ? "Checking…" : ""))
+            text: card.error !== "" ? card.error : (card.summary !== "" ? card.summary : (card.pending ? strings.t("card.checking") : ""))
             textFormat: Text.PlainText
+            horizontalAlignment: Text.AlignLeft
             wrapMode: Text.WordWrap
             maximumLineCount: 3
             elide: Text.ElideRight
             opacity: card.pending ? 0.55 : 1
             color: card.error !== "" ? card.warn : card.dim
             font.family: card.fontFamily
-            font.pixelSize: 13
+            font.pixelSize: Style.font.subtitle
         }
 
         // Many outputs: say so before it happens
         Text {
             width: parent.width
             visible: card.outputs > 50 && card.error === ""
-            text: "Makes " + card.outputs + " files"
+            text: Labels.fill(strings.tn("card.outputs", card.outputs), [Commons.I18n.formatNumber(card.outputs)])
+            horizontalAlignment: Text.AlignLeft
             textFormat: Text.PlainText
             color: card.warn
             font.family: card.fontFamily
-            font.pixelSize: 13
+            font.pixelSize: Style.font.subtitle
             font.bold: true
         }
 
         // Remember
         Item {
             width: parent.width
-            height: 24
+            height: Style.space(24)
             Ring { on: card.focusStop === card.rememberStop }
             Rectangle {
                 id: box
-                width: 18; height: 18; radius: 5
+                anchors.left: parent.left
+                width: Style.space(18); height: Style.space(18); radius: Style.space(5)
                 anchors.verticalCenter: parent.verticalCenter
                 color: card.remember ? card.accent : "transparent"
-                border.width: 1.5
+                border.width: Style.spaceReal(1.5)
                 border.color: card.remember ? card.accent : card.dim
                 Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     visible: card.remember
                     text: "✓"
                     color: card.accentInk
-                    font.pixelSize: 13
+                    font.pixelSize: Style.font.subtitle
                     font.bold: true
                 }
             }
             Text {
+                textFormat: Text.PlainText
                 anchors.left: box.right
-                anchors.leftMargin: 10
+                anchors.leftMargin: Style.space(10)
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Remember these settings"
+                text: strings.t("card.remember")
                 color: card.foreground
                 font.family: card.fontFamily
-                font.pixelSize: 13
+                font.pixelSize: Style.font.subtitle
             }
             MouseArea {
                 anchors.fill: parent
@@ -1050,40 +1109,44 @@ Item {
 
         Row {
             anchors.right: parent.right
-            spacing: 10
+            spacing: Style.space(10)
 
             Item {
-                width: 84; height: 34
+                width: Math.max(Style.space(84), cancelText.implicitWidth + Style.space(24)); height: Style.space(34)
                 Ring { on: card.focusStop === card.cancelStop }
                 Rectangle {
                     anchors.fill: parent
-                    radius: 17
+                    radius: Style.space(17)
                     color: card.chipFill
                     Text {
+                        id: cancelText
+                        textFormat: Text.PlainText
                         anchors.centerIn: parent
-                        text: "Cancel"
+                        text: strings.t("card.cancel")
                         color: card.foreground
                         font.family: card.fontFamily
-                        font.pixelSize: 14
+                        font.pixelSize: Style.font.title
                     }
                 }
                 MouseArea { anchors.fill: parent; onClicked: card.cancelRequested() }
             }
 
             Item {
-                width: 84; height: 34
+                width: Math.max(Style.space(84), runText.implicitWidth + Style.space(24)); height: Style.space(34)
                 Ring { on: card.focusStop === card.runStop }
                 Rectangle {
                     anchors.fill: parent
-                    radius: 17
+                    radius: Style.space(17)
                     color: card.accent
                     opacity: card.canRun ? 1 : 0.35
                     Text {
+                        id: runText
+                        textFormat: Text.PlainText
                         anchors.centerIn: parent
-                        text: "Run"
+                        text: strings.t("card.run")
                         color: card.accentInk
                         font.family: card.fontFamily
-                        font.pixelSize: 14
+                        font.pixelSize: Style.font.title
                         font.bold: true
                     }
                 }

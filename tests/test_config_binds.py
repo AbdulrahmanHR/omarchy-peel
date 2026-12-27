@@ -21,6 +21,11 @@ with open(os.path.join(d, "log"), "a") as f:
 if args[:1] == ["eval"]:
     n = len([x for x in os.listdir(d) if x.startswith("eval-")])
     open(os.path.join(d, f"eval-{n}.lua"), "w").write(args[1])
+    # Like Hyprland: an eval empties the error list, then adds its own errors.
+    p = os.path.join(d, "eval_errors")
+    open(os.path.join(d, "configerrors"), "w").write(open(p).read() if os.path.exists(p) else "")
+    p = os.path.join(d, "eval_reply")
+    print(open(p).read() if os.path.exists(p) else "ok")
 elif args == ["configerrors"]:
     p = os.path.join(d, "configerrors")
     sys.stdout.write(open(p).read() if os.path.exists(p) else "")
@@ -216,6 +221,68 @@ class BindsTests(Base):
         lua, = self.evals()
         self.assertIn("set_enabled(false)", lua)
         self.assertNotIn("hl.bind(", lua)
+
+    def test_every_key_works_with_its_own_modmask(self):
+        bits = {"Shift_L": 1, "Shift_R": 1, "Control_L": 4, "Control_R": 4, "Alt_L": 8, "Alt_R": 8,
+                "Super_L": 64, "Super_R": 64}
+        self.assertEqual(set(bits) | {"off"}, set(self.cfg_json()["options"]["keys"]))
+        for key, bit in bits.items():
+            for modmask in (0, bit):
+                with self.subTest(key=key, modmask=modmask):
+                    self.write_cfg(json.dumps({"keys": {"convert": key, "tools": "off", "actions": "off"}}))
+                    self.stage(after=[bind(key, modmask=modmask), bind("mouse:272")])
+                    proc = self.run_cmd(BINDS, "register")
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    status = json.loads(self.run_cmd(BINDS, "status").stdout)
+                    self.assertEqual(status, {"listed": True, "keys": {key: True, "mouse:272": True}})
+                    for f in self.fake.glob("eval-*"):
+                        f.unlink()
+
+    def all_off(self):
+        self.write_cfg('{"keys":{"convert":"off","tools":"off","actions":"off"}}')
+
+    def test_all_off_binds_nothing_and_retires_the_mouse(self):
+        self.all_off()
+        self.stage(after=[])
+        proc = self.run_cmd(BINDS, "register")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lua, = self.evals()
+        self.assertNotIn("hl.bind(", lua)
+        self.assertNotIn("mouse:272", lua)  # not wanted, so the loop below switches it off
+        self.assertIn("if not want[id] then b:set_enabled(false)", lua)
+        self.assertEqual(json.loads(self.run_cmd(BINDS, "status").stdout), {"listed": True, "keys": {}})
+
+    def test_one_wheel_left_keeps_the_mouse(self):
+        self.write_cfg('{"keys":{"convert":"Shift_L","tools":"off","actions":"off"}}')
+        self.stage()
+        self.assertEqual(self.run_cmd(BINDS, "register").returncode, 0)
+        self.assertIn('hl.bind("mouse:272"', self.evals()[0])
+
+    def test_unregister_reports_failure(self):
+        for name, text in (("eval_reply", "error: attempt to index nil"), ("eval_errors", "eval: line 1: boom")):
+            with self.subTest(name=name):
+                (self.fake / name).write_text(text)
+                proc = self.run_cmd(BINDS, "unregister")
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(text, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                (self.fake / name).unlink()
+                (self.fake / "configerrors").unlink()
+
+    def test_unregister_refuses_on_config_errors(self):
+        (self.fake / "configerrors").write_text("error: bad line\n")
+        proc = self.run_cmd(BINDS, "unregister")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.evals(), [])
+
+    def test_register_reports_a_refused_eval_and_rolls_back(self):
+        self.stage()
+        (self.fake / "eval_errors").write_text("eval: line 1: boom")
+        proc = self.run_cmd(BINDS, "register")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("boom", proc.stderr)
+        self.assertIn("could not switch them off", proc.stderr)
+        self.assertNotIn("hl.bind(", self.evals()[1])
 
     def test_status(self):
         self.stage(before=[bind("Shift_L"), bind("Control_L"), bind("Alt_L"), bind("mouse:272")])

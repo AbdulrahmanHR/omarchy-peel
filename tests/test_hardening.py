@@ -3,13 +3,18 @@
     python3 -I -m unittest discover -s tests -p 'test_hardening*' -v
 """
 
+import html
 import importlib.machinery
 import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
+import tarfile
 import tempfile
+import time
 import unittest
 import xml.dom.minidom
 import zipfile
@@ -311,6 +316,440 @@ class ToolOutputFolder(Base):
         proc = run(TOOL, "run", "--tool", "to-grayscale", "--", self.src, config=self.config)
         self.assertEqual(proc.returncode, 0)
         self.assertIn("saving next to the originals", proc.stderr)
+
+
+class FakePath(Base):
+    """Runs peel with a PATH of chosen real programs and fake ones."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+
+    def real(self, *names):
+        for name in names:
+            (self.bin / name).symlink_to(shutil.which(name))
+
+    def fake(self, name, script):
+        path = self.bin / name
+        path.write_text(script)
+        path.chmod(0o755)
+
+    def env(self):
+        return dict(os.environ, XDG_CONFIG_HOME=str(self.config), PATH=str(self.bin))
+
+    def peel(self, *args):
+        return subprocess.run([str(PEEL), *map(str, args)], capture_output=True, text=True, timeout=60,
+                              env=self.env())
+
+    def configure(self, **data):
+        (self.config / "peel").mkdir(exist_ok=True)
+        (self.config / "peel" / "config.json").write_text(json.dumps(data))
+
+    def convert_fails(self, src, to, *words):
+        proc = self.peel("convert", "--to", to, src)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertNotIn("Traceback", proc.stderr)
+        for word in words:
+            self.assertIn(word, proc.stderr)
+        self.assertEqual([n for n in self.listing(src.parent) if n.startswith(".")], [])
+        return proc
+
+    def targets(self, src):
+        return self.peel("targets", src).stdout.split()
+
+
+class MissingPrograms(FakePath):
+    def file(self, name, data=b"x"):
+        path = self.work / name
+        path.write_bytes(data)
+        return path
+
+    def test_7z_and_rar_need_7z(self):
+        self.real("python3", "bsdtar")
+        for name in ("a.7z", "a.rar"):
+            with self.subTest(name=name):
+                src = self.file(name)
+                self.assertEqual(self.targets(src), [])
+                proc = self.convert_fails(src, "zip", "needs 7z (not installed)")
+                self.assertNotIn("cannot convert", proc.stderr)
+        self.assertEqual(self.targets(self.file("a.tar")), ["zip", "tar.gz"])
+        self.convert_fails(self.file("a.tar"), "7z", "needs 7z (not installed)")
+
+    def test_7z_alone_is_not_enough_to_write_zip(self):
+        self.real("python3", "7z")
+        src = self.file("a.rar")
+        self.assertEqual(self.targets(src), ["7z"])
+        self.convert_fails(src, "zip", "needs bsdtar (not installed)")
+
+    def test_svg_needs_magick_when_it_is_used(self):
+        self.real("python3", "rsvg-convert")
+        src = self.file("a.svg", b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>')
+        self.assertEqual(self.targets(src), ["png", "pdf"])
+        self.convert_fails(src, "jpg", "needs magick (not installed)")
+        self.convert_fails(src, "webp", "needs magick (not installed)")
+        self.assertEqual(self.peel("convert", "--to", "png", src).returncode, 0)
+        self.configure(advanced={"image.maxSide": 1280})  # now PNG goes through magick too
+        self.assertEqual(self.targets(src), ["pdf"])
+        self.convert_fails(src, "png", "needs magick (not installed)")
+
+    def test_every_missing_program_and_alternative_is_named(self):
+        self.real("python3")
+        self.convert_fails(self.file("a.docx"), "txt", "soffice and bwrap, or pandoc", "not installed")
+        self.convert_fails(self.file("a.mp4"), "webm", "ffmpeg and ffprobe")
+
+    def test_impossible_pair_still_says_so(self):
+        self.real("python3")
+        self.convert_fails(self.file("a.mp3"), "png", "cannot convert MP3 to PNG")
+        self.convert_fails(self.file("a.gif"), "mp3", "cannot convert GIF to MP3")
+
+    def test_missing_file_program(self):
+        self.real("python3")
+        self.convert_fails(self.file("noextension"), "png", "file is not installed")
+
+    def test_programs_that_do_not_start(self):
+        self.real("python3", "bsdtar")
+        tar = self.work / "a.tar"
+        with tarfile.open(tar, "w") as t:
+            t.add(PEEL, "peel")
+        for name, content in (("systemd-run", "#!/no/such/interpreter\n"), ("systemd-run", "not a program")):
+            with self.subTest(content=content):
+                self.fake(name, content)
+                proc = self.peel("convert", "--to", "zip", "--progress", tar, tar)
+                self.assertEqual(proc.returncode, 1)
+                self.assertNotIn("Traceback", proc.stderr)
+                events = [json.loads(line) for line in proc.stdout.splitlines()]
+                self.assertEqual([e["event"] for e in events], ["start", "error"] * 2 + ["finished"])
+                self.assertIn("systemd-run", events[1]["message"])
+                self.assertEqual(self.listing(self.work), ["a.tar"])
+        (self.bin / "systemd-run").unlink()
+        (self.bin / "bsdtar").unlink()
+        self.fake("bsdtar", "#!/no/such/interpreter\n")
+        self.convert_fails(tar, "zip", "bsdtar")
+
+    def test_unreadable_input_is_a_clean_error(self):
+        self.real("python3", "magick")
+        src = self.file("a.png")
+        src.chmod(0)
+        if os.access(src, os.R_OK):
+            self.skipTest("running as root")
+        self.convert_fails(src, "jpg", "Permission denied")
+
+
+class ReadOnlyArchive(Base):
+    def test_no_leftovers(self):
+        src = self.work / "ro.tar"
+        folder = tarfile.TarInfo("locked")
+        folder.type, folder.mode = tarfile.DIRTYPE, 0o555
+        with tarfile.open(src, "w") as t:
+            t.addfile(folder)
+            t.add(PEEL, "locked/peel")
+        proc = run(PEEL, "convert", "--to", "zip", src, config=self.config)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.listing(self.work), ["ro.tar", "ro.zip"])
+
+
+# Leaves a partial page and a child of its own behind, then hangs.
+SLOW = """#!/bin/sh
+sleep 300 &
+echo $$ $! > "$PIDS.tmp"
+for prefix; do :; done
+echo partial > "$prefix-1.png"
+mv "$PIDS.tmp" "$PIDS"
+wait
+"""
+
+
+class Stopping(FakePath):
+    def setUp(self):
+        super().setUp()
+        self.real("python3", "sleep", "mv")
+        if shutil.which("systemd-run"):
+            self.real("systemd-run")
+        self.fake("pdftoppm", SLOW)
+        self.pids = self.tmp / "pids"
+        self.src = self.work / "a.pdf"
+        self.src.write_bytes(b"%PDF-1.4")
+
+    def alive(self, pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def wait_for(self, check, what):
+        end = time.monotonic() + 20
+        while not check():
+            self.assertLess(time.monotonic(), end, what)
+            time.sleep(0.02)
+
+    def start(self):
+        self.pids.unlink(missing_ok=True)
+        # A test run started with & ignores SIGINT, and children inherit that.
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            proc = subprocess.Popen([str(PEEL), "convert", "--to", "png", "--progress", str(self.src)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=dict(self.env(), PIDS=str(self.pids)))
+        finally:
+            signal.signal(signal.SIGINT, old)
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.stdout.close)
+        self.wait_for(self.pids.exists, "the fake converter did not start")
+        return proc, [int(p) for p in self.pids.read_text().split()]
+
+    def check_gone(self, pids):
+        self.wait_for(lambda: not any(map(self.alive, pids)), "the converter is still running")
+        self.wait_for(lambda: self.listing(self.work) == ["a.pdf"], "temp files were left behind")
+
+    def test_signals(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                proc, pids = self.start()
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=20), 128 + sig)
+                self.assertEqual(self.listing(self.work), ["a.pdf"])
+                self.check_gone(pids)
+                self.assertNotIn("Traceback", proc.stderr.read())
+                self.assertNotIn('"done"', proc.stdout.read())
+
+    def test_sigkill_as_the_shell_does_it(self):
+        proc, pids = self.start()
+        proc.kill()
+        proc.wait(timeout=20)
+        self.check_gone(pids)
+
+    def test_reader_gone(self):
+        self.fake("pdftoppm", "#!/bin/sh\nfor prefix; do :; done\nsleep 1\necho x > \"$prefix-1.png\"\n")
+        proc = subprocess.Popen([str(PEEL), "convert", "--to", "png", "--progress", str(self.src), str(self.src)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env())
+        proc.stdout.readline()
+        proc.stdout.close()
+        self.assertEqual(proc.wait(timeout=20), 128 + signal.SIGPIPE)
+        self.assertEqual(proc.stderr.read(), "")
+        proc.stderr.close()
+        self.assertEqual([n for n in self.listing(self.work) if n.startswith(".")], [])
+
+
+class Notifications(FakePath):
+    def setUp(self):
+        super().setUp()
+        self.real("python3")
+        self.fake("notify-send", """#!/usr/bin/env python3
+import json, os, sys
+open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sent"), "a").write(json.dumps(sys.argv[1:]) + "\\n")
+""")
+        self.fake("env", f'#!/bin/sh\nexec {shutil.which("env")} "$@"\n')
+        # One image per "p" in the file.
+        self.fake("pdftoppm", """#!/usr/bin/env python3
+import sys
+data = open(sys.argv[-2]).read()
+if "bad" in data:
+    sys.exit("<b>broken</b> & gone")
+for n in range(data.count("p")):
+    open(f"{sys.argv[-1]}-{n + 1}.png", "w").write("x")
+""")
+
+    def pdf(self, name, content):
+        path = self.work / name
+        path.write_text(content)
+        return path
+
+    def sent(self, *files):
+        log = self.bin / "sent"
+        log.unlink(missing_ok=True)
+        proc = self.peel("convert", "--to", "png", "--progress", "--notify", *files)
+        self.finished = json.loads(proc.stdout.splitlines()[-1])
+        self.assertNotIn("Traceback", proc.stderr)
+        argv = json.loads(log.read_text())
+        self.assertEqual(argv[:3], ["-a", "Peel", "--"])
+        return argv[3:]
+
+    def test_counts_files_and_outputs_apart(self):
+        three, two = self.pdf("three.pdf", "ppp"), self.pdf("two.pdf", "pp")
+        one, bad = self.pdf("one.pdf", "p"), self.pdf("bad.pdf", "bad")
+        self.assertEqual(self.sent(one), ["Converted to PNG", "one.png"])
+        self.assertEqual(self.sent(one, one), ["Converted to PNG", f"2 files in {self.work}"])
+        self.assertEqual(self.sent(three), ["Converted to PNG", f"three.pdf: 3 files in {self.work}"])
+        self.assertEqual(self.sent(three, two), ["Converted to PNG", f"5 files from 2 originals in {self.work}"])
+        title, body = self.sent(three, bad)
+        self.assertEqual(title, "Converted 1 of 2 to PNG")
+        self.assertTrue(body.startswith("1 failed: "), body)
+        self.assertEqual({k: self.finished[k] for k in ("ok", "converted", "failed")},
+                         {"ok": 3, "converted": 1, "failed": 1})
+
+    def test_outputs_in_several_folders(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        shutil.copy(self.pdf("a.pdf", "p"), other / "b.pdf")
+        self.assertEqual(self.sent(self.work / "a.pdf", other / "b.pdf")[1], "2 files in 2 folders")
+
+    def test_names_and_errors_are_not_markup(self):
+        for name in ("<b>x<b>.pdf", "&lt;b&gt;x.pdf", "&#60;i>x.pdf", "<a href=evil>.pdf", r"\074b>\n.pdf"):
+            with self.subTest(name=name):
+                _, body = self.sent(self.pdf(name, "p"))
+                self.check_inert(body, name[:-4] + ".png")
+        self.check_inert(self.sent(self.pdf("bad.pdf", "bad"))[1], "<b>broken</b> & gone")
+
+    def check_inert(self, body, meant):
+        # notify-send runs g_strcompress on the body.
+        body = body.encode("latin-1", "backslashreplace").decode("unicode_escape") if "\\" in body else body
+        self.assertNotIn("<", body)
+        # Omarchy's daemon decodes up to three times before it looks for tags.
+        for _ in range(3):
+            body = html.unescape(body)
+            self.assertNotRegex(body, r"<[A-Za-z/]")
+        self.assertEqual(body.replace("\u2060", ""), meant)
+
+    def test_broken_notify_send_does_not_fail_the_job(self):
+        (self.bin / "notify-send").write_text("#!/no/such/interpreter\n")
+        proc = self.peel("convert", "--to", "png", "--notify", self.pdf("a.pdf", "p"))
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+
+
+class ChildOutput(unittest.TestCase):
+    """run() of both programs, with small Python children."""
+
+    def each(self):
+        for script, name in ((PEEL, "peel_run"), (TOOL, "peel_tool_run")):
+            with self.subTest(script=script.name):
+                module = load(script, name)
+                yield module, getattr(module, "PeelError", None) or module.ToolError
+
+    def child(self, code):
+        return [sys.executable, "-I", "-c", code]
+
+    def test_much_stderr_does_not_block(self):
+        code = "import sys; sys.stderr.write('x' * 99 + '\\n'); sys.stderr.write(('y' * 99 + '\\n') * 20000); print('end')"
+        for module, _error in self.each():
+            lines = []
+            module.run(self.child(code), 30, on_line=lines.append)
+            self.assertEqual(lines, ["end"])
+
+    def test_error_is_the_last_stderr_line(self):
+        code = "import sys; sys.stderr.write('y\\n' * 200000 + 'the reason\\n'); sys.exit(3)"
+        for module, error in self.each():
+            for on_line in (None, lambda line: None):
+                with self.assertRaises(error) as caught:
+                    module.run(self.child(code), 30, on_line=on_line)
+                self.assertEqual(str(caught.exception), "the reason")
+
+    def test_timeout_applies_while_output_is_read(self):
+        for module, error in self.each():
+            for on_line in (None, lambda line: None):
+                start = time.monotonic()
+                with self.assertRaises(error) as caught:
+                    module.run(self.child("import time; time.sleep(60)"), 1, on_line=on_line)
+                self.assertEqual(str(caught.exception), "timed out")
+                self.assertLess(time.monotonic() - start, 20)
+
+
+    def test_a_process_left_behind_does_not_block(self):
+        for module, _error in self.each():
+            start = time.monotonic()
+            module.run(["sh", "-c", "setsid sleep 12 >/dev/null & exit 0"], 30)
+            self.assertLess(time.monotonic() - start, 9)
+
+
+class OddNames(Base):
+    def test_long_and_non_utf8_names(self):
+        self.png(self.work / "a.png")
+        for name in ("\u6f22" * 80, "bad\udcff"):
+            src = self.work / f"{name}.png"
+            shutil.copy(self.work / "a.png", src)
+            for argv in ((PEEL, "convert", "--to", "webp"), (TOOL, "run", "--tool", "rotate")):
+                with self.subTest(name=ascii(name)[:12], script=argv[0].name):
+                    proc = subprocess.run([*map(str, argv), "--", str(src)], capture_output=True, timeout=60,
+                                          env=dict(os.environ, XDG_CONFIG_HOME=str(self.config)))
+                    self.assertEqual((proc.returncode, proc.stderr), (0, b""))
+                    self.assertTrue(Path(os.fsdecode(proc.stdout.rstrip(b"\n"))).is_file())
+
+
+class ClosedReader(Base):
+    def test_no_traceback(self):
+        self.png(self.work / "a.png")
+        for argv in ((PEEL, "convert", "--to", "webp", "--progress"), (TOOL, "run", "--tool", "rotate", "--progress"),
+                     (PEEL, "convert", "--to", "webp"), (TOOL, "run", "--tool", "rotate"),
+                     (PEEL, "targets"), (TOOL, "targets")):
+            with self.subTest(argv=argv[1:], script=argv[0].name):
+                proc = subprocess.Popen([*map(str, argv), "--", str(self.work / "a.png")],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        env=dict(os.environ, XDG_CONFIG_HOME=str(self.config)))
+                proc.stdout.close()
+                err = proc.stderr.read()
+                proc.stderr.close()
+                self.assertEqual((proc.wait(60), err), (128 + signal.SIGPIPE, b""))
+
+
+    def test_started_without_stdout(self):
+        self.png(self.work / "a.png")
+        for script in (PEEL, TOOL):
+            with self.subTest(script=script.name):
+                proc = subprocess.run(["sh", "-c", '"$0" targets -- "$1" >&-', str(script), str(self.work / "a.png")],
+                                      stderr=subprocess.PIPE, timeout=60)
+                self.assertEqual((proc.returncode, proc.stderr), (0, b""))
+
+
+class LinkWithoutExtension(Base):
+    def test_content_of_the_target_decides(self):
+        self.png(self.work / "a.png")
+        (self.work / "a.png").rename(self.work / "plain")
+        (self.work / "link").symlink_to(self.work / "plain")
+        for script in (PEEL, TOOL):
+            with self.subTest(script=script.name):
+                proc = run(script, "targets", "--json", "--", self.work / "link", config=self.config)
+                data = json.loads(proc.stdout)
+                self.assertTrue(data.get("convert") or data.get("tools"), proc.stdout + proc.stderr)
+
+
+class MissingFolderNotice(FakePath):
+    def test_the_notification_says_where_the_file_went(self):
+        self.png(self.work / "a.png")
+        log = self.tmp / "sent"
+        self.fake("notify-send", f'#!/bin/sh\nprintf "%s\\n" "$@" > {log}\n')
+        self.configure(output={"location": "folder", "folder": str(self.tmp / "gone")})
+        env = dict(self.env(), PATH=f"{self.bin}:{os.environ['PATH']}")
+        for argv in ((PEEL, "convert", "--to", "webp"), (TOOL, "run", "--tool", "rotate")):
+            with self.subTest(script=argv[0].name):
+                subprocess.run([*map(str, argv), "--notify", "--", str(self.work / "a.png")], env=env,
+                               capture_output=True, timeout=60, check=True)
+                self.assertIn(f"Note: output folder {self.tmp / 'gone'} is missing", log.read_text())
+
+
+class PagePublishing(Base):
+    def test_failure_midway_takes_the_pages_back(self):
+        peel = load(PEEL, "peel_pages")
+        src = self.work / "a.pdf"
+        src.write_bytes(b"x")
+
+        def rasterise(_pdf, _out, _dpi, work):
+            for n in range(3):
+                (work / f"{n}.png").write_bytes(b"x" if n < 2 else b"")  # the third one is empty
+            return [work / f"{n}.png" for n in range(3)]
+
+        peel.rasterise = rasterise
+        peel.engine_for = lambda *_: "poppler-raster"
+        with self.assertRaises(peel.PeelError):
+            peel.convert_one(src, "png", None, peel.effective_settings(peel.default_config()))
+        self.assertEqual(self.listing(self.work), ["a.pdf"])
+
+
+class SvgMetadata(Base):
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert needed")
+    def test_png_never_carries_any(self):
+        src = self.work / "a.svg"
+        src.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"><title>SECRET</title>'
+                       '<metadata>SECRET</metadata><rect width="4" height="3"/></svg>')
+        for keep in (True, False):
+            (self.config / "peel").mkdir(exist_ok=True)
+            (self.config / "peel" / "config.json").write_text(json.dumps({"advanced": {"metadata.keep": keep}}))
+            proc = run(PEEL, "convert", "--to", "png", src, config=self.config)
+            data, at, chunks = Path(proc.stdout.strip()).read_bytes(), 8, set()
+            while at < len(data):
+                size = int.from_bytes(data[at:at + 4], "big")
+                chunks.add(data[at + 4:at + 8])
+                at += size + 12
+            self.assertFalse(chunks & {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"}, chunks)
 
 
 if __name__ == "__main__":

@@ -172,6 +172,20 @@ class Targets(Fixtures):
         self.assertNotEqual(peel("convert", "--to", "svg", self.base_png, check=False).returncode, 0)
 
 
+    def test_aliases(self):
+        for alias, key in (("jpe", "jpg"), ("jpeg", "jpg"), ("heif", "heic"), ("tif", "tiff"),
+                           ("oga", "ogg"), ("aif", "aiff")):
+            with self.subTest(alias=alias):
+                path = self.tmp / f"alias.{alias}"
+                path.write_bytes(b"x")
+                self.assertEqual(peel("targets", path).stdout, peel("targets", self.alias_twin(key)).stdout)
+
+    def alias_twin(self, key):
+        path = self.tmp / f"alias.{key}"
+        path.write_bytes(b"x")
+        return path
+
+
 class Convert(Fixtures):
     def test_png_to_webp_next_to_source(self):
         src = self.fresh(self.base_png, "photo.png")

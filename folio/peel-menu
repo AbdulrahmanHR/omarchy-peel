@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Peel in Folio's right-click menu.
+
+    FOLIO_TARGET=webp      peel-menu convert FILE...
+    FOLIO_TARGET=compress  peel-menu tool FILE...
+
+Folio runs this with the selected files and shows the one JSON object it
+prints: a notice, or an error. Peel does the work and picks the output names;
+its own desktop notification stays off, since Folio already says how it went.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+INSTALLED = Path("~/.config/omarchy/plugins/io.github.abdulrahmanhr.peel/bin").expanduser()
+
+
+def find(program):
+    """Peel's own bin/ beside this folder (also through a symlink), then the
+    installed plugin (when this folder is a copy), then PATH."""
+    root = Path(__file__).resolve().parent.parent
+    places = [root / "bin"] if (root / "registry" / "formats.json").is_file() else []
+    for folder in places + [INSTALLED]:
+        path = folder / program
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return shutil.which(program)
+
+
+def clean(text):
+    """One line of valid text: a file name may hold newlines or broken UTF-8."""
+    return " ".join(str(text).encode("utf-8", "replace").decode().split())
+
+
+def base(path):
+    return clean(os.path.basename(str(path)) or path)
+
+
+def say(kind, *text):
+    print(json.dumps({kind: text[0] if len(text) == 1 else list(text)}))
+    return 1 if kind == "error" else 0
+
+
+def run(argv):
+    """Runs Peel; returns its events by name and the last line it complained with."""
+    if shutil.which("setpriv"):
+        # Closing Folio kills this script at once. Peel is told to stop
+        # instead, so it can end its converters and remove its temp files.
+        argv = ["setpriv", "--pdeathsig", "TERM", "--"] + argv
+    events = {}
+    with tempfile.TemporaryFile("w+", errors="replace") as errors:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
+                                text=True, errors="replace", start_new_session=True)
+        with proc.stdout:
+            for line in proc.stdout:
+                try:
+                    event = json.loads(line)
+                    events.setdefault(event["event"], []).append(event)
+                except (ValueError, KeyError, TypeError):
+                    continue
+        proc.wait()
+        errors.seek(0)
+        complaints = errors.read()
+    sys.stderr.write(complaints)
+    lines = [l for l in complaints.splitlines() if l.strip()]
+    return events, clean(lines[-1]) if lines else f"code {proc.returncode}"
+
+
+def report(events, complaint, already):
+    """What Folio shows for the events of one run."""
+    saved = []
+    for event in events.get("done", []):
+        saved += event.get("outputs") or [event.get("output", "")]
+    failed, skipped = events.get("error", []), events.get("skipped", [])
+    if failed:
+        first = (base(failed[0].get("file", "")), clean(failed[0].get("message", "")))
+        if saved:
+            return say("error", "Saved %1, failed %2. %3: %4", str(len(saved)), str(len(failed)), *first)
+        if len(failed) > 1:
+            return say("error", "%1 files failed. %2: %3", str(len(failed)), *first)
+        return say("error", "%1: %2", *first)
+    if "finished" not in events:
+        return say("error", "Peel stopped: %1", complaint)
+    if not saved:
+        reason = clean(skipped[0].get("reason", "")) if skipped else ""
+        if reason:
+            return say("notice", "Nothing to do: %1", reason)
+        return say("notice", "Already %1.", already) if skipped and already else say("notice", "Nothing to do.")
+    one = len(saved) == 1
+    text = ["Saved %1." if one else "Saved %1 files.", base(saved[0]) if one else str(len(saved))]
+    if events.get("warning"):
+        text = [text[0] + " Note: %2", text[1], clean(events["warning"][0].get("message", ""))]
+    return say("notice", *text)
+
+
+def main(argv):
+    target, files = os.environ.get("FOLIO_TARGET", ""), argv[1:]
+    if argv[:1] not in (["convert"], ["tool"]) or not target or not files:
+        print("usage: FOLIO_TARGET=ID peel-menu convert|tool FILE...", file=sys.stderr)
+        return 2
+    convert = argv[0] == "convert"
+    program = find("peel" if convert else "peel-tool")
+    if not program:
+        return say("error", "Peel isn't installed, or its folder has moved.")
+    verb = ["convert", "--to", target] if convert else ["run", "--tool", target]
+    try:
+        events, complaint = run([program, *verb, "--progress", "--", *files])
+    except OSError as error:
+        return say("error", "Peel can't start: %1", clean(error.strerror or error))
+    return report(events, complaint, clean(os.environ.get("FOLIO_TARGET_NAME") or target) if convert else "")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
