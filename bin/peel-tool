@@ -1017,26 +1017,16 @@ def peel_config(show_warnings=False):
         return None
 
 
-def output_dir(progress, config):
-    """(folder, warning): the configured output folder, or None for beside the source;
-    warns once on fallback."""
+def output_dir(config):
+    """The configured output folder, or None for beside the source. Raises ToolError when the
+    chosen place cannot be used or is not known; bin/peel decides that (outputError)."""
     try:
-        output = config["config"]["output"]
-        location, folder = output["location"], output["folder"]
+        error, output = config["outputError"], config["config"]["output"]
+        if not error:
+            return Path(output["folder"]) if output["location"] == "folder" else None
     except (KeyError, TypeError):
-        return None, ""
-    if location != "folder":
-        return None, ""
-    if folder and os.path.isabs(folder) and os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK):
-        return Path(folder), ""
-    message = (f"output folder {folder} is missing or not writable; "
-               "saving next to the originals instead" if folder else
-               "no output folder is set; saving next to the originals instead")
-    if progress:
-        emit(progress, event="warning", message=message)
-    else:
-        print(f"peel-tool: {message}", file=sys.stderr)
-    return None, message
+        error = "nothing was saved: Peel's settings cannot be read, so the output folder is not known"
+    raise ToolError(error)
 
 
 def available_tools(paths):
@@ -1116,7 +1106,9 @@ def cmd_check(tool_id, opt_args, args):
         raise ToolError(f"unknown tool: {tool_id}")
     bad = {"ok": False, "outputs": 0, "summary": ""}
     try:
-        opts = resolve_options(tool_id, opt_args, peel_config(), len(args))
+        config = peel_config()
+        opts = resolve_options(tool_id, opt_args, config, len(args))
+        output_dir(config)
     except ToolError as error:
         return {**bad, "error": str(error)}
     outputs, summary = 0, ""
@@ -1165,7 +1157,14 @@ def cmd_run(tool_id, args, progress, want_notify, opt_args=()):
     label = TOOLS[tool_id][0]
     outputs, failures, skipped = [], [], 0
     total = len(args)
-    outdir, warning = output_dir(progress, config)
+    try:
+        outdir = output_dir(config)
+    except ToolError as error:  # never somewhere the user did not choose: stop before any work
+        emit(progress, event="error", index=0, file=args[0], message=str(error))
+        emit(progress, event="finished", ok=0, failed=total, skipped=0)
+        if want_notify:
+            notify(f"{label} failed", str(error))
+        raise
 
     if tool_id == "merge-pdf":
         sources = []
@@ -1234,14 +1233,13 @@ def cmd_run(tool_id, args, progress, want_notify, opt_args=()):
         print(f"peel-tool: {Path(src).name}: {message}", file=sys.stderr)
 
     if want_notify:
-        note = f"\nNote: {warning}" if warning else ""
         if failures and not outputs:
             notify(f"{label} failed", failures[0][1])
         elif failures:
-            notify(f"{label}: {len(outputs)} done", f"{len(failures)} failed: {failures[0][1]}{note}")
+            notify(f"{label}: {len(outputs)} done", f"{len(failures)} failed: {failures[0][1]}")
         elif outputs:
             body = outputs[0].name if len(outputs) == 1 else f"{len(outputs)} files in {outputs[0].parent}"
-            notify(f"{label} done", body + note)
+            notify(f"{label} done", body)
         elif skipped:
             notify(f"{label}: nothing to do", "skipped")
     return 1 if failures else 0

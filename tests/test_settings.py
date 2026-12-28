@@ -173,9 +173,10 @@ class ConfigCommand(Base):
         src = self.mk("a.png", "-size", "8x8", "xc:red")
         proc = subprocess.run([str(PEEL), "convert", "--to", "webp", str(src)], capture_output=True, text=True,
                               env=self.env, cwd=self.tmp, timeout=60)
-        self.assertEqual(proc.stdout.strip(), str(self.work / "a.webp"))
+        self.assertEqual((proc.returncode, proc.stdout), (1, ""))
         self.assertIn("output.folder must be an absolute path", proc.stderr)
-        self.assertIn("next to the originals", proc.stderr)
+        self.assertIn("nothing was saved", proc.stderr)
+        self.assertEqual([p.name for p in self.work.iterdir()], ["a.png"])
         self.assertEqual(list((self.tmp / "exports").iterdir()), [])
 
     def test_write_is_atomic_leaves_only_config(self):
@@ -196,8 +197,11 @@ class ConfigCommand(Base):
         self.assertEqual(out["effective"]["image.quality"], 60)
         self.assertEqual(out["effective"]["video.crf"], 23)
         self.assertGreaterEqual(proc.stderr.count("invalid config"), 6)
-        # And a conversion still runs.
+        # A conversion runs once the output place, the one part it must not guess, is chosen.
         src = self.mk("a.png", "-size", "20x20", "xc:red")
+        self.assertIn("nothing was saved", out["outputError"])
+        self.assertEqual(self.peel("convert", "--to", "jpg", src).returncode, 1)
+        self.set("output.location", "beside")
         self.assertTrue(self.convert(src, "jpg").exists())
 
 
@@ -319,7 +323,7 @@ class Behaviour(Base):
         out = self.convert(src, "mkv")
         self.assertNotIn("SECRETTITLE", json.dumps(self.ffprobe(out, "format_tags")))
 
-    def test_output_folder_and_fallback(self):
+    def test_output_folder_and_no_fallback(self):
         src = self.mk("pic.png", "-size", "30x30", "xc:blue")
         folder = self.tmp / "dest"
         folder.mkdir()
@@ -331,17 +335,18 @@ class Behaviour(Base):
         again = self.convert(src, "jpg")  # no-overwrite naming
         self.assertEqual(again, folder / "pic (1).jpg")
         self.assertEqual([p.name for p in folder.iterdir() if p.name.startswith(".")], [])
-        # Folder disappears: fall back beside the source, warn once.
+        # Folder disappears: nothing is written, one error, and it works again once it is back.
         shutil.rmtree(folder)
         src2 = self.mk("two.png", "-size", "30x30", "xc:green")
-        events = self.events([src, src2][0], "webp")
-        warnings = [e for e in events if e["event"] == "warning"]
-        self.assertEqual(len(warnings), 1)
-        done = [e for e in events if e["event"] == "done"]
-        self.assertEqual(Path(done[0]["output"]), self.work / "pic.webp")
-        events = [json.loads(l) for l in self.ok("convert", "--to", "bmp", "--progress", src, src2).stdout.splitlines()]
-        self.assertEqual(len([e for e in events if e["event"] == "warning"]), 1)
-        self.assertEqual(len([e for e in events if e["event"] == "done"]), 2)
+        proc = self.peel("convert", "--to", "webp", "--progress", src, src2)
+        self.assertEqual(proc.returncode, 1)
+        events = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertEqual([e["event"] for e in events], ["error", "finished"])
+        self.assertIn(f"output folder {folder} is missing", events[0]["message"])
+        self.assertFalse(folder.exists())
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["pic.png", "two.png"])
+        folder.mkdir()
+        self.assertEqual(self.convert(src2, "webp"), folder / "two.webp")
 
 
 if __name__ == "__main__":

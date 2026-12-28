@@ -302,20 +302,109 @@ class ToolOutputFolder(Base):
         self.assertEqual(self.listing(self.dest), ["p1 (merged).pdf"])
         self.assertEqual(self.listing(self.work), ["p1.pdf", "p2.pdf", "pic.png"])
 
-    def test_missing_folder_warns_once_and_falls_back(self):
+    def test_missing_folder_stops_before_any_work(self):
         self.set_config("folder", str(self.tmp / "gone"))
         proc = run(TOOL, "run", "--tool", "to-grayscale", "--progress", "--", self.src, self.src,
                    config=self.config)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.returncode, 1)
         events = [json.loads(l) for l in proc.stdout.splitlines()]
-        self.assertEqual(len([e for e in events if e["event"] == "warning"]), 1)
-        self.assertEqual(self.listing(self.work), ["pic (gray) (1).png", "pic (gray).png", "pic.png"])
+        self.assertEqual([e["event"] for e in events], ["error", "finished"])
+        self.assertIn("is missing or not writable", events[0]["message"])
+        self.assertEqual(self.listing(self.work), ["pic.png"])
 
-    def test_missing_folder_warns_on_stderr_without_progress(self):
-        self.set_config("folder", str(self.tmp / "gone"))
-        proc = run(TOOL, "run", "--tool", "to-grayscale", "--", self.src, config=self.config)
-        self.assertEqual(proc.returncode, 0)
-        self.assertIn("saving next to the originals", proc.stderr)
+
+class NoOtherPlace(Base):
+    """A job that cannot use the chosen output folder, or cannot know it, writes nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.png(self.work / "a.png")
+        for name in ("one.pdf", "two.pdf"):
+            sh("magick", str(self.work / "a.png"), str(self.work / name))
+        (self.config / "peel").mkdir()
+        self.file = self.config / "peel" / "config.json"
+        self.before = self.listing(self.work)
+        self.locked = self.tmp / "locked"
+        self.locked.mkdir(mode=0o555)
+
+    JOBS = ((PEEL, "convert", "--to", "webp", "a.png"), (PEEL, "convert", "--to", "jpg", "one.pdf"),
+            (TOOL, "run", "--tool", "rotate", "a.png"), (TOOL, "run", "--tool", "split-pdf", "one.pdf"),
+            (TOOL, "run", "--tool", "merge-pdf", "one.pdf", "two.pdf"))
+
+    def refused(self, *words):
+        for script, *args in self.JOBS:
+            with self.subTest(args=args):
+                args = [str(self.work / a) if a.endswith((".png", ".pdf")) else a for a in args]
+                proc = run(script, *args, config=self.config)
+                self.assertEqual((proc.returncode, proc.stdout), (1, ""))
+                self.assertNotIn("Traceback", proc.stderr)
+                for word in ("nothing was saved", *words):
+                    self.assertIn(word, proc.stderr)
+                self.assertEqual(self.listing(self.work), self.before)
+        check = json.loads(run(TOOL, "check", "--json", "--tool", "rotate", "--", self.work / "a.png",
+                               config=self.config).stdout)
+        self.assertFalse(check["ok"])
+        self.assertIn("nothing was saved", check["error"])
+        told = json.loads(run(PEEL, "config", "--json", config=self.config).stdout)["outputError"]
+        self.assertIn("nothing was saved", told)
+
+    def test_folder_that_cannot_be_used(self):
+        for folder, word in ((str(self.tmp / "gone"), "missing or not writable"), (str(self.work / "a.png"), "missing"),
+                             (str(self.locked), "not writable"), ("", "no output folder is set"),
+                             ("relative", "no output folder is set")):
+            with self.subTest(folder=folder):
+                self.file.write_text(json.dumps({"output": {"location": "folder", "folder": folder}}))
+                self.refused(word)
+
+    def test_settings_that_do_not_say(self):
+        for text in ("{broken", "[]", '{"output": 1}', '{"output": {"location": "elsewhere"}}'):
+            with self.subTest(text=text):
+                self.file.write_text(text)
+                self.refused("not known")
+        self.file.write_bytes(b'{"quality": "\xff"}')
+        self.refused("not known")
+
+    def test_settings_link_to_nothing(self):
+        self.file.symlink_to(self.tmp / "nowhere.json")
+        self.refused("not known")
+        self.file.unlink()
+        self.file.parent.rmdir()
+        self.file.parent.symlink_to(self.tmp / "nowhere")
+        self.refused("not known")
+        proc = run(PEEL, "config", "set", "output.location", "beside", config=self.config)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("is a link to nothing: repair or remove it", proc.stderr)
+        self.file.parent.unlink()
+        self.config.rmdir()
+        self.config.symlink_to(self.tmp / "nowhere")
+        self.refused("not known")
+
+    def test_linked_settings_folder_without_a_file_is_a_first_run(self):
+        self.file.parent.rmdir()
+        (self.tmp / "dotfiles").mkdir()
+        self.file.parent.symlink_to(self.tmp / "dotfiles")
+        proc = run(PEEL, "convert", "--to", "webp", "--", self.work / "a.png", config=self.config)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+
+    def test_only_an_explicit_choice_settles_an_unknown_place(self):
+        for text in ("{broken", '{"output": {"location": "Folder", "folder": "/x"}}'):
+            with self.subTest(text=text):
+                self.file.write_text(text)
+                for name, value in (("quality", "high"), ("tools.rotate.angle", "180"), ("keys.tools", "off"),
+                                    ("output.folder", str(self.tmp))):
+                    proc = run(PEEL, "config", "set", name, value, config=self.config)
+                    self.assertEqual(proc.returncode, 1, name)
+                    self.assertIn("choose where to save", proc.stderr)
+                    self.assertEqual(self.file.read_text(), text)
+                proc = run(PEEL, "config", "set", "output.location", "beside", config=self.config)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(run(PEEL, "config", "--json", config=self.config).stdout)["outputError"], "")
+
+    def test_other_bad_settings_do_not_stop_a_job(self):
+        self.file.write_text('{"quality": "best", "advanced": 3}')
+        proc = run(PEEL, "convert", "--to", "webp", "--", self.work / "a.png", config=self.config)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.work / "a.webp").exists())
 
 
 class FakePath(Base):
@@ -703,17 +792,21 @@ class LinkWithoutExtension(Base):
 
 
 class MissingFolderNotice(FakePath):
-    def test_the_notification_says_where_the_file_went(self):
+    def test_the_notification_says_why_nothing_was_saved(self):
         self.png(self.work / "a.png")
         log = self.tmp / "sent"
         self.fake("notify-send", f'#!/bin/sh\nprintf "%s\\n" "$@" > {log}\n')
         self.configure(output={"location": "folder", "folder": str(self.tmp / "gone")})
         env = dict(self.env(), PATH=f"{self.bin}:{os.environ['PATH']}")
-        for argv in ((PEEL, "convert", "--to", "webp"), (TOOL, "run", "--tool", "rotate")):
+        for argv, title in (((PEEL, "convert", "--to", "webp"), "Could not convert to WebP"),
+                            ((TOOL, "run", "--tool", "rotate"), "Rotate failed")):
             with self.subTest(script=argv[0].name):
                 subprocess.run([*map(str, argv), "--notify", "--", str(self.work / "a.png")], env=env,
-                               capture_output=True, timeout=60, check=True)
-                self.assertIn(f"Note: output folder {self.tmp / 'gone'} is missing", log.read_text())
+                               capture_output=True, timeout=60)
+                sent = log.read_text()
+                self.assertIn(title, sent)
+                self.assertIn(f"output folder {self.tmp / 'gone'} is missing", sent)
+                self.assertEqual(self.listing(self.work), ["a.png"])
 
 
 class PagePublishing(Base):

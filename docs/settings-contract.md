@@ -70,8 +70,11 @@ Each bad part is ignored with a warning on stderr and falls back to its default;
 counts. A relative `output.folder` is dropped this way.
 
 If `output.location` is `folder` but the folder is unset, missing or not writable when a job runs,
-`peel` and `peel-tool` save next to the originals. They say so on stderr, or as a
-`{"event": "warning"}` line with `--progress`.
+`peel convert` and `peel-tool run` stop before any work, save nothing and exit 1. The same goes for a
+settings file that cannot be read, or whose `output` part is not valid: the chosen place is then unknown,
+and `config set` takes only `output.location` until that is settled.
+With `--progress` the reason comes as one `{"event": "error"}` line, then `finished`. `peel config --json`
+has it in `outputError` (`""` when jobs can save), and `peel-tool check` answers with it.
 
 ## Fields (v1)
 

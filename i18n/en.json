@@ -9,6 +9,7 @@
   "wheel.hint.keyboard": "Arrows pick · Enter applies\nTab switches · Esc closes",
   "wheel.hint.tabs": "Tap the key or hover a tab to switch",
 
+  "convert.unknown": "Choose where to save in Peel's settings first",
   "convert.beside": "Save a %1 copy next to the original",
   "convert.folder": "Save a %1 copy in your Peel folder",
 

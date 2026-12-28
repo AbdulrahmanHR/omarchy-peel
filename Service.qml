@@ -45,6 +45,8 @@ Item {
   // binds could not be registered, or a setting was turned down.
   property string bindsError: ""
   property string configError: ""
+  // Why jobs cannot save where the settings say; "" when they can.
+  property string outputError: ""
 
   function reloadConfig() {
     if (!configProc.running) configProc.running = true
@@ -93,6 +95,7 @@ Item {
           root.toolFields = data.options.tools || []
           root.effectiveTools = data.effectiveTools || data.options.effectiveTools || {}
           root.configPath = data.path
+          root.outputError = data.outputError || ""
         } catch (e) {
           console.warn("peel: cannot read config: " + e)
         }
@@ -301,8 +304,9 @@ Item {
               ask: t.ask === true,
               description: tp.listKey === "tools"
                 ? strings.t("tool." + t.id + ".description", "")
-                : strings.t(root.config.output && root.config.output.location === "folder" && root.config.output.folder
-                            ? "convert.folder" : "convert.beside").arg(t.label)
+                : root.config.output && root.config.output.location === "folder"
+                  ? strings.t("convert.folder").arg(t.label)
+                  : root.outputError ? strings.t("convert.unknown") : strings.t("convert.beside").arg(t.label)
             }))
           } catch (e) {}
           tp.finish(list, missing)
@@ -370,7 +374,7 @@ Item {
   function enqueue(wheel, target, label, paths, opts) {
     var job = { id: nextJobId++, wheel: wheel, target: target, label: label, files: paths,
                 opts: opts || {},
-                state: "queued", pct: 0, index: 0, done: 0, failed: 0, outputs: [], error: "", warning: "" }
+                state: "queued", pct: 0, index: 0, done: 0, failed: 0, outputs: [], error: "" }
     jobs = jobs.concat([job])
     pump()
   }
@@ -406,7 +410,6 @@ Item {
         else if (ev.event === "progress") root.updateJob(job.id, { pct: ev.pct })
         else if (ev.event === "done") root.updateJob(job.id, { done: job.done + 1, outputs: job.outputs.concat(ev.outputs || [ev.output]) })
         else if (ev.event === "finished") root.updateJob(job.id, { finished: true })
-        else if (ev.event === "warning") root.updateJob(job.id, { warning: ev.message })
         else if (ev.event === "error") root.updateJob(job.id, { failed: job.failed + 1, error: ev.message })
       }
     }
@@ -420,6 +423,7 @@ Item {
         root.history = [Object.assign({}, job, { state: job.failed ? "failed" : "done", pct: 100 })]
           .concat(root.history).slice(0, 20)
         root.jobs = root.jobs.filter(j => j.id !== job.id)
+        if (job.failed) root.reloadConfig()  // for outputError
       }
       root.pump()
     }

@@ -1282,7 +1282,7 @@ class MergeWhole(Base):
 
 
 class OutputFolder(Base):
-    def test_relative_folder_falls_back_with_a_warning(self):
+    def test_relative_folder_stops_the_job(self):
         (self.cfg / "peel").mkdir(parents=True)
         (self.work / "out").mkdir()
         (self.cfg / "peel" / "config.json").write_text(
@@ -1290,18 +1290,17 @@ class OutputFolder(Base):
         src = self.fresh(self.png)
         proc = subprocess.run([str(TOOL), "run", "--progress", "--tool", "rotate", "--", str(src)], cwd=self.work,
                               capture_output=True, text=True, env=self.env(), timeout=120)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.returncode, 1)
         events = [json.loads(l) for l in proc.stdout.splitlines()]
-        self.assertEqual(events[0]["event"], "warning")
-        self.assertIn("saving next to the originals", events[0]["message"])
+        self.assertEqual([e["event"] for e in events], ["error", "finished"])
         self.assertIn("output.folder must be an absolute path", proc.stderr)
-        self.assertEqual(sorted(p.name for p in src.parent.iterdir()), ["base (rotated).png", "base.png"])
+        self.assertEqual([p.name for p in src.parent.iterdir()], ["base.png"])
         self.assertEqual(list((self.work / "out").iterdir()), [])
 
-    def test_relative_folder_is_refused_here_too(self):
-        config = {"config": {"output": {"location": "folder", "folder": "."}}}
-        with mock.patch("sys.stderr"):
-            self.assertIsNone(PT.output_dir(False, config)[0])
+    def test_unreadable_settings_stop_the_job(self):
+        for config in (None, {}, {"config": {}}):
+            with self.assertRaisesRegex(PT.ToolError, "nothing was saved"):
+                PT.output_dir(config)
 
 
 class Stopping(Base):

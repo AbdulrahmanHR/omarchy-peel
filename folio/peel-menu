@@ -93,8 +93,6 @@ def report(events, complaint, already):
         return say("notice", "Already %1.", already) if skipped and already else say("notice", "Nothing to do.")
     one = len(saved) == 1
     text = ["Saved %1." if one else "Saved %1 files.", base(saved[0]) if one else str(len(saved))]
-    if events.get("warning"):
-        text = [text[0] + " Note: %2", text[1], clean(events["warning"][0].get("message", ""))]
     return say("notice", *text)
 
 

@@ -319,7 +319,8 @@ Panel {
 
   function chooseLocation(value) {
     if (!peel) return
-    if (value !== location) peel.setConfig("output.location", value)
+    // With settings that cannot be read, the location shown is only the default.
+    if (value !== location || peel.outputError) peel.setConfig("output.location", value)
     if (value === "folder" && folder === "") chooseFolder()
   }
 
@@ -475,6 +476,7 @@ Panel {
 
   onOpenedChanged: {
     if (!opened) return
+    if (peel) peel.reloadConfig()  // the output folder may have gone, or come back
     cursorActive = false
     focusSection = "convert"
     selectedIndex = landingIndex("convert")
@@ -774,6 +776,11 @@ Panel {
           text: strings.t("panel.notSaved.detail").arg(root.configError)
         }
 
+        ErrorText {
+          visible: text !== ""
+          text: root.peel && root.peel.outputError ? root.peel.outputError : ""
+        }
+
         // ---------- Advanced ----------
         DisclosureRow {
           visible: root.peel !== null && root.advancedFields.length > 0
@@ -943,21 +950,6 @@ Panel {
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                   elide: Text.ElideMiddle
-                }
-
-                // Why the file is not where the settings say, for example.
-                Text {
-                  textFormat: Text.PlainText
-                  Layout.fillWidth: true
-                  text: recentRow.modelData.warning || ""
-                  visible: text !== ""
-                  horizontalAlignment: Text.AlignLeft
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  wrapMode: Text.Wrap
-                  maximumLineCount: 3
-                  elide: Text.ElideRight
                 }
               }
 

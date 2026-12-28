@@ -950,21 +950,18 @@ def cmd_convert(out_key, args, progress, want_notify):
     if not out_key or FORMATS[out_key].get("inputOnly"):
         raise PeelError("unknown target format")
 
-    config = load_config()
+    problems = []
+    config = load_config(problems)
     settings = effective_settings(config)
-    outdir, warning = None, ""
-    if config["output"]["location"] == "folder":
-        folder = config["output"]["folder"]
-        if folder and os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK):
-            outdir = Path(folder)
-        else:
-            warning = (f"output folder {folder} is missing or not writable; "
-                       "saving next to the originals instead" if folder else
-                       "no output folder is set; saving next to the originals instead")
-            if progress:
-                emit(progress, event="warning", message=warning)
-            else:
-                print(f"peel: {warning}", file=sys.stderr)
+    label = FORMATS[out_key]["label"]
+    try:
+        outdir = output_folder(config, problems)
+    except PeelError as error:  # never somewhere the user did not choose: stop before any work
+        emit(progress, event="error", index=0, file=args[0], message=str(error))
+        emit(progress, event="finished", ok=0, converted=0, failed=len(args), skipped=0)
+        if want_notify:
+            notify(f"Could not convert to {label}", str(error))
+        raise
 
     converted, outputs, failures, skipped = [], [], [], 0
     total = len(args)
@@ -1004,14 +1001,12 @@ def cmd_convert(out_key, args, progress, want_notify):
         print(f"peel: {Path(src).name}: {message}", file=sys.stderr)
 
     if want_notify:
-        label = FORMATS[out_key]["label"]
-        note = f"\nNote: {warning}" if warning else ""
         if failures and not outputs:
             notify(f"Could not convert to {label}", failures[0][1])
         elif failures:
-            notify(f"Converted {len(converted)} of {total} to {label}", f"{len(failures)} failed: {failures[0][1]}{note}")
+            notify(f"Converted {len(converted)} of {total} to {label}", f"{len(failures)} failed: {failures[0][1]}")
         elif outputs:
-            notify(f"Converted to {label}", saved_text(converted, outputs) + note)
+            notify(f"Converted to {label}", saved_text(converted, outputs))
     return 1 if failures else 0
 
 
@@ -1139,16 +1134,53 @@ def warn_config(path, message):
     print(f"peel: invalid config {path}: {message}; ignoring it", file=sys.stderr)
 
 
-def load_config():
-    """Merged config; bad parts (plus a stderr warning each) fall back to defaults."""
+def output_folder(config, problems):
+    """The folder outputs go to, None for beside each original. Raises PeelError when the
+    chosen place cannot be used or is not known (problems, from load_config)."""
+    choose = "nothing was saved: choose where to save in Peel's settings, because"
+    if problems:
+        raise PeelError(f"{choose} the output folder is not known: {problems[0]}")
+    if config["output"]["location"] != "folder":
+        return None
+    folder = config["output"]["folder"]
+    if not folder:
+        raise PeelError(f"{choose} no output folder is set")
+    if not os.path.isdir(folder) or not os.access(folder, os.W_OK | os.X_OK):
+        raise PeelError(f"{choose} the output folder {folder} is missing or not writable")
+    return Path(folder)
+
+
+def output_error(config, problems):
+    try:
+        output_folder(config, problems)
+    except PeelError as error:
+        return str(error)
+    return ""
+
+
+def dead_link(path):
+    """The part of path that is a link to nothing, or None."""
+    return next((p for p in (path, *path.parents) if p.is_symlink() and not p.exists()), None)
+
+
+def load_config(problems=None):
+    """Merged config; bad parts (plus a stderr warning each) fall back to defaults.
+    problems, a list, gets what leaves the chosen output place unknown: a job must
+    not take the default for that."""
+    problems = [] if problems is None else problems
     path = config_path()
     config = default_config()
     try:
-        raw = path.read_text()
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
+        broken = dead_link(path)
+        if broken:  # the settings are kept elsewhere, and that is gone
+            print(f"peel: {broken} is a link to nothing; using defaults", file=sys.stderr)
+            problems.append(f"{broken} is a link to nothing")
         return config
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         print(f"peel: cannot read {path}: {error}; using defaults", file=sys.stderr)
+        problems.append(f"cannot read {path}: {error_text(error)}")
         return config
     try:
         data = json.loads(raw)
@@ -1156,6 +1188,7 @@ def load_config():
             raise PeelError("top level must be an object")
     except (ValueError, PeelError) as error:
         print(f"peel: invalid config {path}: {error}; using defaults", file=sys.stderr)
+        problems.append(f"{path} is not valid ({error})")
         return config
 
     try:
@@ -1177,12 +1210,14 @@ def load_config():
     output = data.get("output", {})
     if not isinstance(output, dict):
         warn_config(path, "'output' must be an object")
+        problems.append(f"'output' in {path} must be an object")
         output = {}
     if "location" in output:
         if output["location"] in [o["value"] for o in OUTPUT_LOCATIONS]:
             config["output"]["location"] = output["location"]
         else:
             warn_config(path, "'output.location' must be beside or folder")
+            problems.append(f"'output.location' in {path} must be beside or folder")
     if "folder" in output:
         try:
             if not isinstance(output["folder"], str):
@@ -1241,6 +1276,9 @@ def effective_settings(config):
 
 def write_config(config):
     path = config_path()
+    broken = dead_link(path.parent)
+    if broken:
+        raise PeelError(f"cannot save the settings, {broken} is a link to nothing: repair or remove it")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=path.parent)
     try:
@@ -1313,18 +1351,24 @@ def cmd_config(rest, as_json):
     if rest and rest[0] == "set":
         if len(rest) != 3:
             raise PeelError(SET_USAGE)
-        write_config(apply_setting(load_config(), rest[1], rest[2]))
+        problems = []
+        config = load_config(problems)
+        if problems and rest[1] != "output.location":
+            # Writing the file would put the default there, beside the originals, unasked.
+            raise PeelError(f"choose where to save (output.location) first: {problems[0]}")
+        write_config(apply_setting(config, rest[1], rest[2]))
         return 0
     if rest:
         raise PeelError(f"unknown config action '{rest[0]}'")
-    config = load_config()
+    problems = []
+    config = load_config(problems)
     effective = effective_settings(config)
     if as_json:
         print(json.dumps({
             "config": config, "effective": effective, "effectiveTools": effective_tools(config),
             "options": {"keys": ALLOWED_KEYS, "quality": QUALITIES, "advanced": ADVANCED_FIELDS,
                         "tools": TOOL_FIELDS, "output": {"location": OUTPUT_LOCATIONS}},
-            "path": str(config_path())}))
+            "path": str(config_path()), "outputError": output_error(config, problems)}))
     else:
         for wheel in WHEELS:
             print(f"keys.{wheel} = {config['keys'][wheel]}")

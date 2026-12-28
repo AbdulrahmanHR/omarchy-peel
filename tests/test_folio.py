@@ -87,7 +87,7 @@ class ManifestTests(unittest.TestCase):
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "say":
                 texts |= {c.value for a in node.args for c in ast.walk(a)
                           if isinstance(c, ast.Constant) and isinstance(c.value, str) and re.search(r"%\d|\.$", c.value)}
-        texts |= {"Saved %1.", "Saved %1 files.", "Saved %1. Note: %2", "Saved %1 files. Note: %2"}  # built in report()
+        texts |= {"Saved %1.", "Saved %1 files."}  # built in report()
         self.assertEqual(set(catalog), texts)
         for key, value in catalog.items():
             self.assertEqual(key, value)
@@ -200,10 +200,6 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(self.said, {"error": ["Peel stopped: %1", "peel: it broke"]})
         self.assertIn("trace", proc.stderr)  # Folio's journal
-
-    def test_warning_is_shown_with_the_result(self):
-        self.menu("convert", "/a", FAKE_OUT=events({"event": "warning", "message": "beside the originals"}, done("/o/1")))
-        self.assertEqual(self.said, {"notice": ["Saved %1. Note: %2", "1", "beside the originals"]})
 
     def test_never_sends_a_notification(self):
         self.menu("convert", "/a", FAKE_OUT=events(done("/o/1")))

@@ -185,7 +185,8 @@ AVIF uses the image quality minus 25 (85 becomes 60), because its scale is stric
 
 Output goes **next to the original** by default, or into one folder you choose
 (an absolute path to an existing, writable directory). A relative path is refused. If the
-folder is missing when a job runs, the output goes next to the original and Peel says so.
+folder is missing or not writable when a job starts, Peel stops, saves nothing and tells you why:
+bring the folder back, choose another, or switch to **Next to original**.
 
 Settings live in `~/.config/peel/config.json`. You can also use the CLI;
 the format is documented in [`docs/settings-contract.md`](docs/settings-contract.md).
